@@ -273,7 +273,7 @@ func TestHandleAdd(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/add abc")
 	_ = bot.HandleAdd(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Invalid node ID") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Invalid ID") {
 		t.Errorf("expected invalid ID error, got: %v", mockCl.sentMessages)
 	}
 
@@ -297,7 +297,7 @@ func TestHandleAdd(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/add 3182")
 	_ = bot.HandleAdd(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Added node <b>3182</b>") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Added <b>#3182</b>") {
 		t.Errorf("expected success message, got: %v", mockCl.sentMessages)
 	}
 	if !bot.storage.GetState().HasWatchlist(3182) {
@@ -312,7 +312,7 @@ func TestHandleAdd(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/add 3182")
 	_ = bot.HandleAdd(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "already on the watchlist") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "already watched") {
 		t.Errorf("expected already in watchlist message, got: %v", mockCl.sentMessages)
 	}
 
@@ -320,7 +320,7 @@ func TestHandleAdd(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/add 4055")
 	_ = bot.HandleAdd(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Added node <b>4055</b>") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Added <b>#4055</b>") {
 		t.Errorf("expected success message for 4055, got: %v", mockCl.sentMessages)
 	}
 	if !bot.storage.GetState().HasWatchlist(4055) {
@@ -347,7 +347,7 @@ func TestHandleDel(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/del foo")
 	_ = bot.HandleDel(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Invalid node ID") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Invalid ID") {
 		t.Errorf("expected invalid ID message, got: %v", mockCl.sentMessages)
 	}
 
@@ -355,7 +355,7 @@ func TestHandleDel(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/del 7777")
 	_ = bot.HandleDel(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "not in the watchlist") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "not in watchlist") {
 		t.Errorf("expected not in watchlist message, got: %v", mockCl.sentMessages)
 	}
 
@@ -363,7 +363,7 @@ func TestHandleDel(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/del 3182")
 	_ = bot.HandleDel(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Removed node <b>3182</b>") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Removed <b>#3182</b>") {
 		t.Errorf("expected removed message, got: %v", mockCl.sentMessages)
 	}
 	if bot.storage.GetState().HasWatchlist(3182) {
@@ -402,13 +402,13 @@ func TestHandleList(t *testing.T) {
 		t.Fatalf("expected 1 message, got: %d", len(mockCl.sentMessages))
 	}
 	msg := mockCl.sentMessages[0]
-	if !strings.Contains(msg, "Monitored Nodes (2)") {
+	if !strings.Contains(msg, "Nodes (2)") {
 		t.Errorf("missing header in list: %s", msg)
 	}
-	if !strings.Contains(msg, "🟢 <b>Node 3182</b>: HEALTHY") || !strings.Contains(msg, "🔴 <b>Node 4055</b>: DEGRADED") {
+	if !strings.Contains(msg, "🟢 <b>#3182</b>") || !strings.Contains(msg, "🔴 <b>#4055</b>") {
 		t.Errorf("missing status lines: %s", msg)
 	}
-	if !strings.Contains(msg, "Score: <code>0.9984</code>") || !strings.Contains(msg, "Saturation: <code>90.35%</code>") {
+	if !strings.Contains(msg, "<code>0.9984</code>") || !strings.Contains(msg, "<code>90.35%</code>") {
 		t.Errorf("missing score or saturation in list: %s", msg)
 	}
 }
@@ -433,7 +433,7 @@ func TestHandleStatus(t *testing.T) {
 		t.Fatalf("expected 1 message, got: %d", len(mockCl.sentMessages))
 	}
 	msg := mockCl.sentMessages[0]
-	if !strings.Contains(msg, "Node 3182 Live Status") || !strings.Contains(msg, "0.9984") || !strings.Contains(msg, "90.35%") {
+	if !strings.Contains(msg, "<b>#3182</b>") || !strings.Contains(msg, "0.9984") || !strings.Contains(msg, "90.35%") {
 		t.Errorf("unexpected status message: %s", msg)
 	}
 
@@ -441,7 +441,7 @@ func TestHandleStatus(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/status 9999")
 	_ = bot.HandleStatus(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Error querying node") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "<b>#9999</b> error") {
 		t.Errorf("expected error querying node, got: %v", mockCl.sentMessages)
 	}
 
@@ -455,7 +455,7 @@ func TestHandleStatus(t *testing.T) {
 		t.Fatalf("expected 1 message, got: %d", len(mockCl.sentMessages))
 	}
 	allMsg := mockCl.sentMessages[0]
-	if !strings.Contains(allMsg, "Live Status Report (2 nodes)") || !strings.Contains(allMsg, "Node 3182") || !strings.Contains(allMsg, "Node 4055") {
+	if !strings.Contains(allMsg, "Status (2)") || !strings.Contains(allMsg, "#3182") || !strings.Contains(allMsg, "#4055") {
 		t.Errorf("unexpected all-nodes status report: %s", allMsg)
 	}
 }
@@ -480,11 +480,11 @@ func TestHandleSaturation(t *testing.T) {
 		t.Fatalf("expected 1 message, got: %d", len(mockCl.sentMessages))
 	}
 	msg := mockCl.sentMessages[0]
-	if !strings.Contains(msg, "Node 3182 Stake Saturation") ||
-		!strings.Contains(msg, "Operator Pledge:") ||
-		!strings.Contains(msg, "Delegated Stake:") ||
-		!strings.Contains(msg, "Total Stake:") ||
-		!strings.Contains(msg, "90.35%") {
+	if !strings.Contains(msg, "#3182 Saturation: 90.35%") ||
+		!strings.Contains(msg, "Pledge:") ||
+		!strings.Contains(msg, "Delegated:") ||
+		!strings.Contains(msg, "Total:") ||
+		!strings.Contains(msg, "Max Cap:") {
 		t.Errorf("unexpected saturation breakdown: %s", msg)
 	}
 
@@ -492,7 +492,7 @@ func TestHandleSaturation(t *testing.T) {
 	mockCl.sentMessages = nil
 	ctx = newCommandContext(authChatID, "/saturation 9998")
 	_ = bot.HandleSaturation(bot.tgBot, ctx)
-	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Failed to get saturation") {
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "<b>#9998</b> error") {
 		t.Errorf("expected error message, got: %v", mockCl.sentMessages)
 	}
 
@@ -506,7 +506,7 @@ func TestHandleSaturation(t *testing.T) {
 		t.Fatalf("expected 1 message, got: %d", len(mockCl.sentMessages))
 	}
 	allMsg := mockCl.sentMessages[0]
-	if !strings.Contains(allMsg, "Watchlist Saturation (2 nodes)") || !strings.Contains(allMsg, "Node 3182") || !strings.Contains(allMsg, "Node 4055") {
+	if !strings.Contains(allMsg, "Saturation (2)") || !strings.Contains(allMsg, "#3182") || !strings.Contains(allMsg, "#4055") {
 		t.Errorf("unexpected all-nodes saturation: %s", allMsg)
 	}
 }

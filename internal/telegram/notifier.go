@@ -45,20 +45,16 @@ func (n *Notifier) SendBatch(ctx context.Context, events []state.Event) error {
 
 	var sb strings.Builder
 	if len(events) == 1 {
-		if allRecovered {
-			sb.WriteString(fmt.Sprintf("✅ <b>Nym Node Recovery:</b>\n\n%s", events[0].Message()))
-		} else {
-			sb.WriteString(fmt.Sprintf("🚨 <b>Nym Node Alert:</b>\n\n%s", events[0].Message()))
-		}
+		sb.WriteString(events[0].Message())
 	} else {
 		if allRecovered {
-			sb.WriteString(fmt.Sprintf("✅ <b>Nym Node Recovery Report (%d nodes):</b>\n\n", len(events)))
+			sb.WriteString(fmt.Sprintf("✅ <b>Recovered (%d):</b>\n", len(events)))
 		} else {
-			sb.WriteString(fmt.Sprintf("🚨 <b>Nym Node Alert Report (%d alerts):</b>\n\n", len(events)))
+			sb.WriteString(fmt.Sprintf("🚨 <b>Alerts (%d):</b>\n", len(events)))
 		}
 		for i, ev := range events {
 			if i > 0 {
-				sb.WriteString("\n\n")
+				sb.WriteString("\n")
 			}
 			sb.WriteString(ev.Message())
 		}

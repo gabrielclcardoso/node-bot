@@ -18,15 +18,14 @@ import (
 	"github.com/gabrielclcardoso/node-bot/internal/nym"
 )
 
-const HelpMessage = `🤖 <b>Nym Node Monitoring Bot</b>
+const HelpMessage = `🤖 <b>Nym Node Bot</b>
 
-<b>Available Commands:</b>
-• <code>/add &lt;node_id...&gt;</code> — Add one or more nodes to the watchlist
-• <code>/del &lt;node_id...&gt;</code> — Remove one or more nodes from the watchlist
-• <code>/list</code> — List all monitored nodes with latest score and saturation %
-• <code>/status [node_id]</code> — Run an immediate live health check
-• <code>/saturation [node_id]</code> — View stake breakdown and saturation %
-• <code>/help</code> — Show this help message`
+• <code>/add &lt;id...&gt;</code> — Add nodes
+• <code>/del &lt;id...&gt;</code> — Remove nodes
+• <code>/list</code> — Watchlist summary
+• <code>/status [id]</code> — Live check
+• <code>/saturation [id]</code> — Stake info
+• <code>/help</code> — Show commands`
 
 // sendReply sends an HTML message to chatID, falling back to plain text if needed.
 func sendReply(b *gotgbot.Bot, chatID int64, text string) error {
@@ -76,7 +75,7 @@ func (bot *Bot) HandleAdd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 	args := getCommandArgs(ctx)
 	if len(args) == 0 {
-		return sendReply(b, ctx.EffectiveChat.Id, "⚠️ <b>Usage:</b> <code>/add &lt;node_id...&gt;</code>\n<i>Example:</i> <code>/add 3182 4055</code>")
+		return sendReply(b, ctx.EffectiveChat.Id, "⚠️ <b>Usage:</b> <code>/add &lt;id...&gt;</code>")
 	}
 
 	for _, arg := range args {
@@ -88,7 +87,7 @@ func (bot *Bot) HandleAdd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 		nodeID64, err := strconv.ParseUint(trimmed, 10, 32)
 		if err != nil || nodeID64 == 0 {
-			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid node ID <code>%s</code>: must be a positive integer.", html.EscapeString(displayArg)))
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid ID <code>%s</code>", html.EscapeString(displayArg)))
 			continue
 		}
 		nodeID := uint32(nodeID64)
@@ -98,21 +97,21 @@ func (bot *Bot) HandleAdd(b *gotgbot.Bot, ctx *ext.Context) error {
 		cancel()
 
 		if errors.Is(err, nym.ErrNodeNotFound) || errors.Is(err, nym.ErrNodeUnbonded) {
-			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Node <b>%d</b> was not found or is unbonded on the Nym network.", nodeID))
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> not found or unbonded.", nodeID))
 			continue
 		}
 		if err != nil {
-			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Error validating node <b>%d</b>: %s", nodeID, html.EscapeString(err.Error())))
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> error: %s", nodeID, html.EscapeString(err.Error())))
 			continue
 		}
 
 		if bot.storage.GetState().HasWatchlist(nodeID) {
-			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("ℹ️ Node <b>%d</b> is already on the watchlist.", nodeID))
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("ℹ️ <b>#%d</b> already watched.", nodeID))
 			continue
 		}
 
 		if err := bot.storage.AddWatchlistNode(nodeID); err != nil {
-			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Failed to add node <b>%d</b> to storage: %s", nodeID, html.EscapeString(err.Error())))
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> save error: %s", nodeID, html.EscapeString(err.Error())))
 			continue
 		}
 
@@ -121,7 +120,7 @@ func (bot *Bot) HandleAdd(b *gotgbot.Bot, ctx *ext.Context) error {
 			bot.stateMach.ProcessCheck(ns, score, scoreErr, time.Now().UTC())
 		})
 
-		_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("✅ Added node <b>%d</b> to watchlist (Routing Score: <code>%.4f</code>).", nodeID, score))
+		_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("✅ Added <b>#%d</b> (<code>%.4f</code>)", nodeID, score))
 	}
 
 	return nil
@@ -135,7 +134,7 @@ func (bot *Bot) HandleDel(b *gotgbot.Bot, ctx *ext.Context) error {
 
 	args := getCommandArgs(ctx)
 	if len(args) == 0 {
-		return sendReply(b, ctx.EffectiveChat.Id, "⚠️ <b>Usage:</b> <code>/del &lt;node_id...&gt;</code>\n<i>Example:</i> <code>/del 3182</code>")
+		return sendReply(b, ctx.EffectiveChat.Id, "⚠️ <b>Usage:</b> <code>/del &lt;id...&gt;</code>")
 	}
 
 	for _, arg := range args {
@@ -147,22 +146,22 @@ func (bot *Bot) HandleDel(b *gotgbot.Bot, ctx *ext.Context) error {
 
 		nodeID64, err := strconv.ParseUint(trimmed, 10, 32)
 		if err != nil || nodeID64 == 0 {
-			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid node ID <code>%s</code>: must be a positive integer.", html.EscapeString(displayArg)))
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid ID <code>%s</code>", html.EscapeString(displayArg)))
 			continue
 		}
 		nodeID := uint32(nodeID64)
 
 		if !bot.storage.GetState().HasWatchlist(nodeID) {
-			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("ℹ️ Node <b>%d</b> was not in the watchlist.", nodeID))
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("ℹ️ <b>#%d</b> not in watchlist.", nodeID))
 			continue
 		}
 
 		if err := bot.storage.RemoveWatchlistNode(nodeID); err != nil {
-			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Failed to remove node <b>%d</b>: %s", nodeID, html.EscapeString(err.Error())))
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> error: %s", nodeID, html.EscapeString(err.Error())))
 			continue
 		}
 
-		_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("🗑️ Removed node <b>%d</b> from watchlist.", nodeID))
+		_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("🗑️ Removed <b>#%d</b>", nodeID))
 	}
 
 	return nil
@@ -176,7 +175,7 @@ func (bot *Bot) HandleList(b *gotgbot.Bot, ctx *ext.Context) error {
 
 	watchlist := bot.storage.GetWatchlist()
 	if len(watchlist) == 0 {
-		return sendReply(b, ctx.EffectiveChat.Id, "📋 <b>Watchlist is empty.</b>\nUse <code>/add &lt;node_id&gt;</code> to start monitoring nodes.")
+		return sendReply(b, ctx.EffectiveChat.Id, "📋 <b>Watchlist empty.</b>\nUse <code>/add &lt;id&gt;</code>")
 	}
 
 	reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -199,11 +198,6 @@ func (bot *Bot) HandleList(b *gotgbot.Bot, ctx *ext.Context) error {
 			emoji = "⚪"
 		}
 
-		statusText := string(ns.State)
-		if statusText == "" {
-			statusText = "UNKNOWN"
-		}
-
 		scoreStr := "N/A"
 		if hasState && (ns.LastScore > 0 || ns.State != model.NodeStateUnknown) {
 			scoreStr = fmt.Sprintf("%.4f", ns.LastScore)
@@ -214,10 +208,10 @@ func (bot *Bot) HandleList(b *gotgbot.Bot, ctx *ext.Context) error {
 			satStr = fmt.Sprintf("%.2f%%", satInfo.SaturationPercent)
 		}
 
-		lines = append(lines, fmt.Sprintf("%s <b>Node %d</b>: %s | Score: <code>%s</code> | Saturation: <code>%s</code>", emoji, nodeID, statusText, scoreStr, satStr))
+		lines = append(lines, fmt.Sprintf("%s <b>#%d</b>: <code>%s</code> | <code>%s</code>", emoji, nodeID, scoreStr, satStr))
 	}
 
-	msg := fmt.Sprintf("📋 <b>Monitored Nodes (%d):</b>\n\n%s", len(watchlist), strings.Join(lines, "\n"))
+	msg := fmt.Sprintf("📋 <b>Nodes (%d)</b> — <i>Score | Sat</i>\n\n%s", len(watchlist), strings.Join(lines, "\n"))
 	return sendReply(b, ctx.EffectiveChat.Id, msg)
 }
 
@@ -239,7 +233,7 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 
 		nodeID64, err := strconv.ParseUint(trimmed, 10, 32)
 		if err != nil || nodeID64 == 0 {
-			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid node ID <code>%s</code>. Usage: <code>/status [node_id]</code>", html.EscapeString(displayArg)))
+			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid ID <code>%s</code>", html.EscapeString(displayArg)))
 		}
 		nodeID := uint32(nodeID64)
 
@@ -256,7 +250,7 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 					bot.stateMach.ProcessCheck(ns, 0, annotErr, now)
 				})
 			}
-			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Error querying node <b>%d</b>: %s", nodeID, html.EscapeString(annotErr.Error())))
+			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> error: %s", nodeID, html.EscapeString(annotErr.Error())))
 		}
 
 		score, scoreErr := annot.RoutingScore()
@@ -298,14 +292,12 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 		}
 
 		msg := fmt.Sprintf(
-			"📊 <b>Node %d Live Status:</b>\n"+
-				"• State: %s <b>%s</b>\n"+
-				"• Routing Score: <code>%.4f</code> (min: %.2f)\n"+
-				"• Saturation: <code>%s</code>\n"+
-				"• Role: <code>%s</code>\n"+
-				"• Checked: %s",
+			"📊 <b>#%d</b> (%s <b>%s</b>)\n"+
+				"• Score: <code>%.4f</code> (min %.2f)\n"+
+				"• Sat: <code>%s</code> | Role: <code>%s</code>\n"+
+				"• Time: %s",
 			nodeID, emoji, stateStr, score, bot.cfg.MinRoutingScore, satStr, html.EscapeString(role),
-			now.Format("2006-01-02 15:04:05 UTC"),
+			now.Format("15:04:05 UTC"),
 		)
 		return sendReply(b, ctx.EffectiveChat.Id, msg)
 	}
@@ -313,7 +305,7 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 	// All watchlist nodes live check
 	watchlist := bot.storage.GetWatchlist()
 	if len(watchlist) == 0 {
-		return sendReply(b, ctx.EffectiveChat.Id, "📋 <b>Watchlist is empty.</b>\nUse <code>/add &lt;node_id&gt;</code> to start monitoring nodes.")
+		return sendReply(b, ctx.EffectiveChat.Id, "📋 <b>Watchlist empty.</b>\nUse <code>/add &lt;id&gt;</code>")
 	}
 
 	reqCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -403,10 +395,10 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 
 		scoreStr := fmt.Sprintf("%.4f", res.ns.LastScore)
 		if res.checkErr != nil {
-			scoreStr = "error"
+			scoreStr = "err"
 		}
 
-		lines = append(lines, fmt.Sprintf("%s <b>Node %d</b>: %s | Score: <code>%s</code> | Sat: <code>%s</code>", emoji, res.nodeID, res.ns.State, scoreStr, satStr))
+		lines = append(lines, fmt.Sprintf("%s <b>#%d</b>: <code>%s</code> | <code>%s</code>", emoji, res.nodeID, scoreStr, satStr))
 	}
 
 	_ = bot.storage.UpdateState(func(s *model.State) {
@@ -415,7 +407,7 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 		}
 	})
 
-	msg := fmt.Sprintf("📊 <b>Live Status Report (%d nodes):</b>\n\n%s", len(watchlist), strings.Join(lines, "\n"))
+	msg := fmt.Sprintf("📊 <b>Status (%d)</b> — <i>Score | Sat</i>\n\n%s", len(watchlist), strings.Join(lines, "\n"))
 	return sendReply(b, ctx.EffectiveChat.Id, msg)
 }
 
@@ -437,7 +429,7 @@ func (bot *Bot) HandleSaturation(b *gotgbot.Bot, ctx *ext.Context) error {
 
 		nodeID64, err := strconv.ParseUint(trimmed, 10, 32)
 		if err != nil || nodeID64 == 0 {
-			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid node ID <code>%s</code>. Usage: <code>/saturation [node_id]</code>", html.EscapeString(displayArg)))
+			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid ID <code>%s</code>", html.EscapeString(displayArg)))
 		}
 		nodeID := uint32(nodeID64)
 
@@ -446,22 +438,21 @@ func (bot *Bot) HandleSaturation(b *gotgbot.Bot, ctx *ext.Context) error {
 
 		satInfo, err := bot.nymClient.GetNodeSaturation(reqCtx, nodeID)
 		if err != nil {
-			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Failed to get saturation for node <b>%d</b>: %s", nodeID, html.EscapeString(err.Error())))
+			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> error: %s", nodeID, html.EscapeString(err.Error())))
 		}
 
 		msg := fmt.Sprintf(
-			"💰 <b>Node %d Stake Saturation:</b>\n"+
-				"• Operator Pledge: <code>%s NYM</code>\n"+
-				"• Delegated Stake: <code>%s NYM</code>\n"+
-				"• Total Stake: <code>%s NYM</code>\n"+
-				"• Saturation Point: <code>%s NYM</code>\n"+
-				"• Saturation: <b>%.2f%%</b>",
+			"💰 <b>#%d Saturation: %.2f%%</b>\n"+
+				"• Pledge: <code>%s NYM</code>\n"+
+				"• Delegated: <code>%s NYM</code>\n"+
+				"• Total: <code>%s NYM</code>\n"+
+				"• Max Cap: <code>%s NYM</code>",
 			satInfo.NodeID,
+			satInfo.SaturationPercent,
 			formatAmount(satInfo.OperatorStake/1e6),
 			formatAmount(satInfo.DelegateStake/1e6),
 			formatAmount(satInfo.TotalStakeNYM()),
 			formatAmount(satInfo.SaturationPointNYM()),
-			satInfo.SaturationPercent,
 		)
 		return sendReply(b, ctx.EffectiveChat.Id, msg)
 	}
@@ -469,7 +460,7 @@ func (bot *Bot) HandleSaturation(b *gotgbot.Bot, ctx *ext.Context) error {
 	// All watchlist nodes saturation summary
 	watchlist := bot.storage.GetWatchlist()
 	if len(watchlist) == 0 {
-		return sendReply(b, ctx.EffectiveChat.Id, "📋 <b>Watchlist is empty.</b>\nUse <code>/saturation &lt;node_id&gt;</code> or add nodes with <code>/add &lt;node_id&gt;</code>.")
+		return sendReply(b, ctx.EffectiveChat.Id, "📋 <b>Watchlist empty.</b>\nUse <code>/add &lt;id&gt;</code>")
 	}
 
 	reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -513,13 +504,13 @@ func (bot *Bot) HandleSaturation(b *gotgbot.Bot, ctx *ext.Context) error {
 	var lines []string
 	for _, res := range results {
 		if res.err != nil {
-			lines = append(lines, fmt.Sprintf("• <b>Node %d</b>: error (%s)", res.nodeID, html.EscapeString(res.err.Error())))
+			lines = append(lines, fmt.Sprintf("• <b>#%d</b>: err", res.nodeID))
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("• <b>Node %d</b>: <b>%.2f%%</b> | Total: <code>%s NYM</code>", res.nodeID, res.satInfo.SaturationPercent, formatAmount(res.satInfo.TotalStakeNYM())))
+		lines = append(lines, fmt.Sprintf("• <b>#%d</b>: <b>%.2f%%</b> (<code>%s NYM</code>)", res.nodeID, res.satInfo.SaturationPercent, formatAmount(res.satInfo.TotalStakeNYM())))
 	}
 
-	msg := fmt.Sprintf("💰 <b>Watchlist Saturation (%d nodes):</b>\n\n%s", len(watchlist), strings.Join(lines, "\n"))
+	msg := fmt.Sprintf("💰 <b>Saturation (%d)</b>\n\n%s", len(watchlist), strings.Join(lines, "\n"))
 	return sendReply(b, ctx.EffectiveChat.Id, msg)
 }
 

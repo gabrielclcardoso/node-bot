@@ -101,7 +101,7 @@ func TestHysteresisDegradedToHealthy(t *testing.T) {
 	if ev2.DowntimeDuration <= 0 {
 		t.Errorf("expected positive downtime duration, got: %v", ev2.DowntimeDuration)
 	}
-	if !strings.Contains(ev2.Message(), "RECOVERED") || !strings.Contains(ev2.Message(), "Downtime") {
+	if !strings.Contains(ev2.Message(), "RECOVERED") || !strings.Contains(ev2.Message(), "down ") {
 		t.Errorf("unexpected recovery message format: %s", ev2.Message())
 	}
 

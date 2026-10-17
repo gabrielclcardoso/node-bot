@@ -90,7 +90,7 @@ func TestNotifierSingleAndMultipleAlerts(t *testing.T) {
 	if len(mockClient.sentMessages) != 1 {
 		t.Fatalf("expected 1 message, got: %d", len(mockClient.sentMessages))
 	}
-	if !strings.Contains(mockClient.sentMessages[0], "Node 3182 DEGRADED") {
+	if !strings.Contains(mockClient.sentMessages[0], "#3182 DEGRADED") {
 		t.Errorf("unexpected message body: %s", mockClient.sentMessages[0])
 	}
 
@@ -116,10 +116,10 @@ func TestNotifierSingleAndMultipleAlerts(t *testing.T) {
 		t.Fatalf("expected batched single message, got %d messages", len(mockClient.sentMessages))
 	}
 	msg := mockClient.sentMessages[0]
-	if !strings.Contains(msg, "Alert Report (2 alerts)") {
+	if !strings.Contains(msg, "Alerts (2)") {
 		t.Errorf("missing batch header: %s", msg)
 	}
-	if !strings.Contains(msg, "Node 3182 DEGRADED") || !strings.Contains(msg, "Node 4055 RECOVERED") {
+	if !strings.Contains(msg, "#3182 DEGRADED") || !strings.Contains(msg, "#4055 RECOVERED") {
 		t.Errorf("missing alert details: %s", msg)
 	}
 }
@@ -206,8 +206,8 @@ func TestNotifierRecoveryHeaders(t *testing.T) {
 	if len(mockClient.sentMessages) != 1 {
 		t.Fatalf("expected 1 message, got: %d", len(mockClient.sentMessages))
 	}
-	if !strings.Contains(mockClient.sentMessages[0], "✅ <b>Nym Node Recovery:</b>") {
-		t.Errorf("expected recovery header for single recovery, got: %s", mockClient.sentMessages[0])
+	if !strings.Contains(mockClient.sentMessages[0], "✅ <b>#3182 RECOVERED</b>") {
+		t.Errorf("expected recovery message for single recovery, got: %s", mockClient.sentMessages[0])
 	}
 
 	// Multiple recoveries batch
@@ -230,7 +230,7 @@ func TestNotifierRecoveryHeaders(t *testing.T) {
 	if len(mockClient.sentMessages) != 1 {
 		t.Fatalf("expected 1 message, got: %d", len(mockClient.sentMessages))
 	}
-	if !strings.Contains(mockClient.sentMessages[0], "Recovery Report (2 nodes)") {
+	if !strings.Contains(mockClient.sentMessages[0], "Recovered (2)") {
 		t.Errorf("expected recovery report header for all-recovered batch, got: %s", mockClient.sentMessages[0])
 	}
 }

@@ -41,21 +41,21 @@ type Event struct {
 	Timestamp        time.Time
 }
 
-// Message returns a user-friendly formatted message describing the event.
+// Message returns a concise, mobile-friendly formatted message describing the event.
 func (e Event) Message() string {
 	switch e.Type {
 	case EventDegraded:
-		return fmt.Sprintf("⚠️ Node %d DEGRADED: routing score %.4f (threshold: %.2f)", e.NodeID, e.Score, e.Threshold)
+		return fmt.Sprintf("⚠️ <b>#%d DEGRADED</b>: <code>%.4f</code> (min %.2f)", e.NodeID, e.Score, e.Threshold)
 	case EventRecovered:
 		if e.DowntimeDuration > 0 {
-			return fmt.Sprintf("✅ Node %d RECOVERED: routing score %.4f (Downtime: %s)", e.NodeID, e.Score, formatDuration(e.DowntimeDuration))
+			return fmt.Sprintf("✅ <b>#%d RECOVERED</b>: <code>%.4f</code> (down %s)", e.NodeID, e.Score, formatDuration(e.DowntimeDuration))
 		}
-		return fmt.Sprintf("✅ Node %d RECOVERED: routing score %.4f", e.NodeID, e.Score)
+		return fmt.Sprintf("✅ <b>#%d RECOVERED</b>: <code>%.4f</code>", e.NodeID, e.Score)
 	case EventUnreachable:
 		if e.Error != nil {
-			return fmt.Sprintf("🚨 Node %d UNREACHABLE: %d consecutive API failures (%s)", e.NodeID, e.Consecutive, html.EscapeString(e.Error.Error()))
+			return fmt.Sprintf("🚨 <b>#%d UNREACHABLE</b> (%dx): %s", e.NodeID, e.Consecutive, html.EscapeString(e.Error.Error()))
 		}
-		return fmt.Sprintf("🚨 Node %d UNREACHABLE: %d consecutive API failures", e.NodeID, e.Consecutive)
+		return fmt.Sprintf("🚨 <b>#%d UNREACHABLE</b> (%dx)", e.NodeID, e.Consecutive)
 	default:
 		return ""
 	}
