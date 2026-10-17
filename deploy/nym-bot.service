@@ -1,0 +1,56 @@
+[Unit]
+Description=Nym Node Monitoring Telegram Bot (Go)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nymbot
+Group=nymbot
+EnvironmentFile=/etc/nym-bot/nym-bot.env
+ExecStart=/usr/local/bin/nym-node-bot
+
+# Memory Limits (< 30 MB RSS on 1 GB VM)
+MemoryAccounting=yes
+MemoryHigh=22M
+MemoryMax=28M
+CPUAccounting=yes
+CPUQuota=15%
+
+# Runtime Tuning
+Environment="GOMEMLIMIT=16MiB"
+Environment="GOGC=50"
+
+# Lifecycle
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=15s
+
+# Hardened Sandboxing
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Storage
+StateDirectory=nym-bot
+WorkingDirectory=/var/lib/nym-bot
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nym-bot
+
+[Install]
+WantedBy=multi-user.target

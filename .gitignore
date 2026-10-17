@@ -1,5 +1,10 @@
 # data
 nodes.bin
+data/
+*.tmp.*
+nym-node-bot
+coverage.out
+*.test
 
 # Private keys
 constants.py
