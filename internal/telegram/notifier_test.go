@@ -233,6 +233,31 @@ func TestNotifierRecoveryHeaders(t *testing.T) {
 	if !strings.Contains(mockClient.sentMessages[0], "Recovered (2)") {
 		t.Errorf("expected recovery report header for all-recovered batch, got: %s", mockClient.sentMessages[0])
 	}
+
+	// Multiple reminders batch
+	mockClient.sentMessages = nil
+	remBatch := []state.Event{
+		{
+			Type:             state.EventStillDegraded,
+			NodeID:           3182,
+			Score:            0.80,
+			PreviousScore:    0.85,
+			DowntimeDuration: 3 * time.Hour,
+			Timestamp:        time.Now(),
+		},
+		{
+			Type:             state.EventStillUnreachable,
+			NodeID:           4055,
+			DowntimeDuration: 3 * time.Hour,
+			Timestamp:        time.Now(),
+		},
+	}
+	if err := notifier.SendBatch(context.Background(), remBatch); err != nil {
+		t.Fatalf("failed to send reminder batch: %v", err)
+	}
+	if len(mockClient.sentMessages) != 1 || !strings.Contains(mockClient.sentMessages[0], "Reminders (2)") {
+		t.Errorf("expected Reminders (2) batch header, got: %v", mockClient.sentMessages)
+	}
 }
 
 func TestNotifierContextCancellation(t *testing.T) {

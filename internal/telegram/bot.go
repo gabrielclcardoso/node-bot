@@ -64,7 +64,12 @@ func NewBot(cfg *config.Config, store *storage.Storage, client *nym.Client, mach
 		return nil, errors.New("nymClient cannot be nil")
 	}
 	if mach == nil {
-		mach = state.NewMachine(cfg.MinRoutingScore)
+		mach = state.NewMachine(
+			cfg.MinRoutingScore,
+			state.WithReminderSchedule(cfg.ReminderSchedule),
+			state.WithReminderMinImprovement(cfg.ReminderMinImprovement),
+			state.WithUrgentDropDelta(cfg.UrgentDropDelta),
+		)
 	}
 
 	bot := &Bot{
@@ -120,6 +125,9 @@ func (b *Bot) RegisterHandlers() {
 		b.dispatcher.AddHandler(handlers.NewCommand("list", auth(b.HandleList)))
 		b.dispatcher.AddHandler(handlers.NewCommand("status", auth(b.HandleStatus)))
 		b.dispatcher.AddHandler(handlers.NewCommand("saturation", auth(b.HandleSaturation)))
+		b.dispatcher.AddHandler(handlers.NewCommand("mute", auth(b.HandleMute)))
+		b.dispatcher.AddHandler(handlers.NewCommand("ack", auth(b.HandleAck)))
+		b.dispatcher.AddHandler(handlers.NewCommand("unmute", auth(b.HandleUnmute)))
 		b.dispatcher.AddHandler(handlers.NewCommand("help", auth(b.HandleHelp)))
 		b.dispatcher.AddHandler(handlers.NewCommand("start", auth(b.HandleHelp)))
 	})

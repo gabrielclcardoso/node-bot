@@ -100,7 +100,12 @@ func NewApp(cfg *config.Config, opts ...AppOption) (*App, error) {
 	}
 
 	if app.stateMach == nil {
-		app.stateMach = state.NewMachine(cfg.MinRoutingScore)
+		app.stateMach = state.NewMachine(
+			cfg.MinRoutingScore,
+			state.WithReminderSchedule(cfg.ReminderSchedule),
+			state.WithReminderMinImprovement(cfg.ReminderMinImprovement),
+			state.WithUrgentDropDelta(cfg.UrgentDropDelta),
+		)
 	}
 
 	if app.tgBot == nil {
@@ -290,6 +295,9 @@ func runCheckCycle(
 				}
 			}
 			ev := mach.ProcessCheck(&ns, res.score, res.err, now)
+			if ev.Type == state.EventNone {
+				ev = mach.EvaluateReminder(&ns, now)
+			}
 			s.SetNode(ns)
 			if ev.Type != state.EventNone {
 				events = append(events, ev)
@@ -376,6 +384,9 @@ func main() {
 		"max_workers", cfg.MaxWorkers,
 		"nym_api_url", cfg.NymAPIURL,
 		"log_level", cfg.LogLevel,
+		"reminder_schedule", cfg.ReminderSchedule,
+		"reminder_min_improvement", cfg.ReminderMinImprovement,
+		"urgent_drop_delta", cfg.UrgentDropDelta,
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGINT)

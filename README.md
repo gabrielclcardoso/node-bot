@@ -9,7 +9,7 @@ Designed specifically to run under tight memory constraints (e.g., Oracle Cloud 
 ## Features
 
 - **Ultra-Low Memory Footprint**: Idles at ~12–16 MB RSS; compiled as a single static binary with zero external runtime dependencies.
-- **Hysteresis State Machine**: Eliminates false-alarm alert spam by requiring 2 consecutive checks before transitioning between states (`HEALTHY` $\leftrightarrow$ `DEGRADED`).
+- **Hysteresis State Machine**: Eliminates false-alarm alert spam by requiring 2 consecutive checks before transitioning between states (`HEALTHY` $\leftrightarrow$ `DEGRADED`), and sends trend-aware escalating reminders (`1h -> 3h -> 6h`) plus urgent score-drop alerts while a node remains down without improving.
 - **Crash-Safe Persistence**: Atomic POSIX write-sync-rename protocol (`state.json.tmp` -> `fsync` -> `rename`) preventing state corruption on unexpected restarts or power cuts.
 - **Silent Security Model**: Silently drops messages from unauthorized Telegram users without leaking presence, preventing reflection attacks or bot detection by port scanners.
 - **Nym API V1/V2 Support**: Queries validator annotations, epoch reward parameters (cached 1h), and bonded node stakes (cached 2m) with strict timeouts and exponential backoff.
@@ -26,6 +26,9 @@ Designed specifically to run under tight memory constraints (e.g., Oracle Cloud 
 | `/list` | Display all monitored nodes with status emoji (`✅ HEALTHY`, `⚠️ DEGRADED`, `🚨 UNREACHABLE`, `❓ UNKNOWN`), latest score, and saturation %. |
 | `/status [id]` | Run an on-demand live routing score check for a specific node or all watchlist nodes. |
 | `/saturation [id]` | Display operator pledge, delegate stake, total stake, and saturation % relative to current epoch parameters. |
+| `/mute <id> [dur]` | Mute reminders for a node (e.g., `/mute 3182 12h`, `/mute 3182 1d`), or omit duration to mute until recovery. |
+| `/ack <id...>` | Acknowledge one or more nodes and mute reminders until recovery. |
+| `/unmute <id...>` | Clear an active mute or acknowledgement and resume reminders. |
 | `/help` | Show command reference and syntax. |
 
 ---
@@ -63,6 +66,9 @@ TELEGRAM_CHAT_ID="123456789"
 DATA_PATH="/var/lib/nym-bot/state.json"
 CHECK_INTERVAL="15m"
 MIN_ROUTING_SCORE="0.95"
+REMINDER_INTERVAL="1h,3h,6h"
+REMINDER_MIN_IMPROVEMENT="0.01"
+URGENT_DROP_DELTA="0.15"
 NYM_API_URL="https://validator.nymtech.net"
 MAX_WORKERS="3"
 LOG_LEVEL="INFO"

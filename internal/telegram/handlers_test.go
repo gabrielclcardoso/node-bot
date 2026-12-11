@@ -250,7 +250,8 @@ func TestHandleHelp(t *testing.T) {
 	}
 	msg := mockCl.sentMessages[0]
 	if !strings.Contains(msg, "/add") || !strings.Contains(msg, "/del") || !strings.Contains(msg, "/list") ||
-		!strings.Contains(msg, "/status") || !strings.Contains(msg, "/saturation") {
+		!strings.Contains(msg, "/status") || !strings.Contains(msg, "/saturation") ||
+		!strings.Contains(msg, "/mute") || !strings.Contains(msg, "/ack") || !strings.Contains(msg, "/unmute") {
 		t.Errorf("help message missing commands: %s", msg)
 	}
 }
@@ -641,6 +642,15 @@ func TestHandlersNilContextSafety(t *testing.T) {
 		if err := bot.HandleSaturation(bot.tgBot, c); err != nil {
 			t.Errorf("unexpected error on nil ctx: %v", err)
 		}
+		if err := bot.HandleMute(bot.tgBot, c); err != nil {
+			t.Errorf("unexpected error on nil ctx: %v", err)
+		}
+		if err := bot.HandleAck(bot.tgBot, c); err != nil {
+			t.Errorf("unexpected error on nil ctx: %v", err)
+		}
+		if err := bot.HandleUnmute(bot.tgBot, c); err != nil {
+			t.Errorf("unexpected error on nil ctx: %v", err)
+		}
 		if err := bot.HandleHelp(bot.tgBot, c); err != nil {
 			t.Errorf("unexpected error on nil ctx: %v", err)
 		}
@@ -702,5 +712,127 @@ func TestStatusEmoji(t *testing.T) {
 		if got := statusEmoji(tt.state); got != tt.want {
 			t.Errorf("statusEmoji(%q) = %q, want %q", tt.state, got, tt.want)
 		}
+	}
+}
+
+func TestHandleMuteAckUnmuteAndStatusSafety(t *testing.T) {
+	const authChatID = int64(12345)
+	bot, mockCl, server := setupTestBot(t, authChatID)
+	defer server.Close()
+
+	// Usage messages when no args
+	for _, tc := range []struct {
+		cmd string
+		fn  func(*gotgbot.Bot, *ext.Context) error
+	}{
+		{"/mute", bot.HandleMute},
+		{"/ack", bot.HandleAck},
+		{"/unmute", bot.HandleUnmute},
+	} {
+		mockCl.sentMessages = nil
+		_ = tc.fn(bot.tgBot, newCommandContext(authChatID, tc.cmd))
+		if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Usage:") {
+			t.Errorf("%s without args expected Usage message, got: %v", tc.cmd, mockCl.sentMessages)
+		}
+	}
+
+	// Invalid ID & not in watchlist
+	mockCl.sentMessages = nil
+	_ = bot.HandleMute(bot.tgBot, newCommandContext(authChatID, "/mute abc 1h"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Invalid ID") {
+		t.Errorf("expected Invalid ID, got: %v", mockCl.sentMessages)
+	}
+
+	mockCl.sentMessages = nil
+	_ = bot.HandleMute(bot.tgBot, newCommandContext(authChatID, "/mute 3182 1h"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "not in watchlist") {
+		t.Errorf("expected not in watchlist, got: %v", mockCl.sentMessages)
+	}
+
+	// Watchlist node 4055 (degraded in mock API)
+	_ = bot.storage.AddWatchlistNode(4055)
+	oldAlert := time.Now().UTC().Add(-4 * time.Hour)
+	_ = bot.storage.UpdateNodeState(4055, func(ns *model.NodeState) {
+		ns.State = model.NodeStateDegraded
+		ns.LastScore = 0.85
+		ns.DegradedSince = &oldAlert
+		ns.LastAlertAt = &oldAlert
+		ns.LastAlertScore = 0.85
+		ns.ReminderCount = 1
+	})
+
+	// Invalid duration
+	mockCl.sentMessages = nil
+	_ = bot.HandleMute(bot.tgBot, newCommandContext(authChatID, "/mute 4055 bogus"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Invalid duration") {
+		t.Errorf("expected Invalid duration, got: %v", mockCl.sentMessages)
+	}
+
+	// Timed mute with day suffix
+	mockCl.sentMessages = nil
+	_ = bot.HandleMute(bot.tgBot, newCommandContext(authChatID, "/mute 4055 1d"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Muted <b>#4055</b>") {
+		t.Errorf("expected Muted confirmation, got: %v", mockCl.sentMessages)
+	}
+	ns, _ := bot.storage.GetNodeState(4055)
+	if ns.MutedUntil == nil || ns.AckedUntilRecovery {
+		t.Fatalf("expected timed mute state, got: %+v", ns)
+	}
+
+	// /list and /status should display 🔇 badge, and /status must NOT advance LastAlertAt or ReminderCount
+	mockCl.sentMessages = nil
+	_ = bot.HandleList(bot.tgBot, newCommandContext(authChatID, "/list"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "🔇") {
+		t.Errorf("expected 🔇 badge in /list output, got: %v", mockCl.sentMessages)
+	}
+
+	mockCl.sentMessages = nil
+	_ = bot.HandleStatus(bot.tgBot, newCommandContext(authChatID, "/status 4055"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "🔇") {
+		t.Errorf("expected 🔇 badge in /status <id> output, got: %v", mockCl.sentMessages)
+	}
+
+	mockCl.sentMessages = nil
+	_ = bot.HandleStatus(bot.tgBot, newCommandContext(authChatID, "/status"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "🔇") {
+		t.Errorf("expected 🔇 badge in /status all output, got: %v", mockCl.sentMessages)
+	}
+
+	afterStatus, _ := bot.storage.GetNodeState(4055)
+	if afterStatus.ReminderCount != 1 || afterStatus.LastAlertAt == nil || !afterStatus.LastAlertAt.Equal(oldAlert) {
+		t.Errorf("/status must not advance LastAlertAt or ReminderCount; got %+v", afterStatus)
+	}
+
+	// /mute without duration -> ack until recovery
+	mockCl.sentMessages = nil
+	_ = bot.HandleMute(bot.tgBot, newCommandContext(authChatID, "/mute 4055"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Acknowledged <b>#4055</b>") {
+		t.Errorf("expected Acknowledged message, got: %v", mockCl.sentMessages)
+	}
+	ns, _ = bot.storage.GetNodeState(4055)
+	if !ns.AckedUntilRecovery || ns.MutedUntil != nil {
+		t.Fatalf("expected AckedUntilRecovery=true and MutedUntil=nil, got: %+v", ns)
+	}
+
+	// /unmute clears mute/ack
+	mockCl.sentMessages = nil
+	_ = bot.HandleUnmute(bot.tgBot, newCommandContext(authChatID, "/unmute 4055"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Unmuted <b>#4055</b>") {
+		t.Errorf("expected Unmuted message, got: %v", mockCl.sentMessages)
+	}
+	ns, _ = bot.storage.GetNodeState(4055)
+	if ns.IsMuted(time.Now().UTC()) {
+		t.Fatalf("expected node 4055 to be unmuted, got: %+v", ns)
+	}
+
+	// /ack sets AckedUntilRecovery
+	mockCl.sentMessages = nil
+	_ = bot.HandleAck(bot.tgBot, newCommandContext(authChatID, "/ack 4055"))
+	if len(mockCl.sentMessages) != 1 || !strings.Contains(mockCl.sentMessages[0], "Acknowledged <b>#4055</b>") {
+		t.Errorf("expected Acknowledged message from /ack, got: %v", mockCl.sentMessages)
+	}
+	ns, _ = bot.storage.GetNodeState(4055)
+	if !ns.AckedUntilRecovery {
+		t.Fatalf("expected AckedUntilRecovery=true after /ack")
 	}
 }

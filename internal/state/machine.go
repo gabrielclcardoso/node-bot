@@ -14,18 +14,26 @@ import (
 type EventType string
 
 const (
-	EventNone        EventType = "NONE"
-	EventDegraded    EventType = "ALERT_DEGRADED"
-	EventRecovered   EventType = "ALERT_RECOVERED"
-	EventUnreachable EventType = "ALERT_UNREACHABLE"
+	EventNone             EventType = "NONE"
+	EventDegraded         EventType = "ALERT_DEGRADED"
+	EventRecovered        EventType = "ALERT_RECOVERED"
+	EventUnreachable      EventType = "ALERT_UNREACHABLE"
+	EventStillDegraded    EventType = "REMINDER_DEGRADED"
+	EventStillUnreachable EventType = "REMINDER_UNREACHABLE"
+	EventUrgentDrop       EventType = "ALERT_URGENT_DROP"
 )
 
 const (
-	DefaultDegradedThreshold    = 2
-	DefaultHealthyThreshold     = 2
-	DefaultUnreachableThreshold = 3
-	DefaultMinRoutingScore      = 0.95
+	DefaultDegradedThreshold      = 2
+	DefaultHealthyThreshold       = 2
+	DefaultUnreachableThreshold   = 3
+	DefaultMinRoutingScore        = 0.95
+	DefaultReminderMinImprovement = 0.01
+	DefaultUrgentDropDelta        = 0.15
 )
+
+// DefaultReminderSchedule defines the default escalating reminder intervals (1h -> 3h -> 6h).
+var DefaultReminderSchedule = []time.Duration{1 * time.Hour, 3 * time.Hour, 6 * time.Hour}
 
 // Event describes a significant state transition or alert condition.
 type Event struct {
@@ -34,6 +42,7 @@ type Event struct {
 	PreviousState    model.NodeStatus
 	CurrentState     model.NodeStatus
 	Score            float64
+	PreviousScore    float64
 	Threshold        float64
 	DowntimeDuration time.Duration
 	Consecutive      int
@@ -56,6 +65,25 @@ func (e Event) Message() string {
 			return fmt.Sprintf("🚨 <b>#%d UNREACHABLE</b> (%dx): %s", e.NodeID, e.Consecutive, html.EscapeString(e.Error.Error()))
 		}
 		return fmt.Sprintf("🚨 <b>#%d UNREACHABLE</b> (%dx)", e.NodeID, e.Consecutive)
+	case EventStillDegraded:
+		trend := "→ stalled"
+		if e.Score < e.PreviousScore-0.0001 {
+			trend = fmt.Sprintf("↘ from %.4f", e.PreviousScore)
+		}
+		if e.DowntimeDuration > 0 {
+			return fmt.Sprintf("🔁 <b>#%d STILL DEGRADED</b>: <code>%.4f</code> (%s, down %s)", e.NodeID, e.Score, trend, formatDuration(e.DowntimeDuration))
+		}
+		return fmt.Sprintf("🔁 <b>#%d STILL DEGRADED</b>: <code>%.4f</code> (%s)", e.NodeID, e.Score, trend)
+	case EventUrgentDrop:
+		if e.DowntimeDuration > 0 {
+			return fmt.Sprintf("📉 <b>#%d SCORE DROP</b>: <code>%.4f</code> (↘ from %.4f, down %s)", e.NodeID, e.Score, e.PreviousScore, formatDuration(e.DowntimeDuration))
+		}
+		return fmt.Sprintf("📉 <b>#%d SCORE DROP</b>: <code>%.4f</code> (↘ from %.4f)", e.NodeID, e.Score, e.PreviousScore)
+	case EventStillUnreachable:
+		if e.DowntimeDuration > 0 {
+			return fmt.Sprintf("🔁 <b>#%d STILL UNREACHABLE</b> (down %s)", e.NodeID, formatDuration(e.DowntimeDuration))
+		}
+		return fmt.Sprintf("🔁 <b>#%d STILL UNREACHABLE</b>", e.NodeID)
 	default:
 		return ""
 	}
@@ -91,12 +119,50 @@ func WithUnreachableThreshold(n int) MachineOption {
 	}
 }
 
+// WithReminderSchedule sets the reminder backoff schedule; an empty or nil slice disables scheduled reminders.
+func WithReminderSchedule(schedule []time.Duration) MachineOption {
+	return func(m *Machine) {
+		if len(schedule) == 0 {
+			m.ReminderSchedule = nil
+			return
+		}
+		cp := make([]time.Duration, 0, len(schedule))
+		for _, d := range schedule {
+			if d > 0 {
+				cp = append(cp, d)
+			}
+		}
+		m.ReminderSchedule = cp
+	}
+}
+
+// WithReminderMinImprovement sets the minimum score gain required to suppress a scheduled reminder.
+func WithReminderMinImprovement(delta float64) MachineOption {
+	return func(m *Machine) {
+		if delta >= 0 && delta <= 1.0 {
+			m.ReminderMinImprovement = delta
+		}
+	}
+}
+
+// WithUrgentDropDelta sets the score drop threshold for early urgent alerts (0 disables).
+func WithUrgentDropDelta(delta float64) MachineOption {
+	return func(m *Machine) {
+		if delta >= 0 && delta <= 1.0 {
+			m.UrgentDropDelta = delta
+		}
+	}
+}
+
 // Machine implements the hysteresis state machine for node health tracking.
 type Machine struct {
-	MinRoutingScore      float64
-	DegradedThreshold    int
-	HealthyThreshold     int
-	UnreachableThreshold int
+	MinRoutingScore        float64
+	DegradedThreshold      int
+	HealthyThreshold       int
+	UnreachableThreshold   int
+	ReminderSchedule       []time.Duration
+	ReminderMinImprovement float64
+	UrgentDropDelta        float64
 }
 
 // NewMachine initializes a hysteresis state machine with default or custom thresholds.
@@ -105,11 +171,17 @@ func NewMachine(minRoutingScore float64, opts ...MachineOption) *Machine {
 		minRoutingScore = DefaultMinRoutingScore
 	}
 
+	defaultSched := make([]time.Duration, len(DefaultReminderSchedule))
+	copy(defaultSched, DefaultReminderSchedule)
+
 	m := &Machine{
-		MinRoutingScore:      minRoutingScore,
-		DegradedThreshold:    DefaultDegradedThreshold,
-		HealthyThreshold:     DefaultHealthyThreshold,
-		UnreachableThreshold: DefaultUnreachableThreshold,
+		MinRoutingScore:        minRoutingScore,
+		DegradedThreshold:      DefaultDegradedThreshold,
+		HealthyThreshold:       DefaultHealthyThreshold,
+		UnreachableThreshold:   DefaultUnreachableThreshold,
+		ReminderSchedule:       defaultSched,
+		ReminderMinImprovement: DefaultReminderMinImprovement,
+		UrgentDropDelta:        DefaultUrgentDropDelta,
 	}
 
 	for _, opt := range opts {
@@ -150,6 +222,10 @@ func (m *Machine) ProcessScore(ns *model.NodeState, score float64, now time.Time
 					t := now
 					ns.DegradedSince = &t
 				}
+				alertAt := now
+				ns.LastAlertAt = &alertAt
+				ns.LastAlertScore = score
+				ns.ReminderCount = 0
 				return Event{
 					Type:          EventDegraded,
 					NodeID:        ns.NodeID,
@@ -179,6 +255,11 @@ func (m *Machine) ProcessScore(ns *model.NodeState, score float64, now time.Time
 				downtime = now.Sub(*ns.DegradedSince)
 				ns.DegradedSince = nil
 			}
+			ns.LastAlertAt = nil
+			ns.LastAlertScore = 0
+			ns.ReminderCount = 0
+			ns.MutedUntil = nil
+			ns.AckedUntilRecovery = false
 			return Event{
 				Type:             EventRecovered,
 				NodeID:           ns.NodeID,
@@ -228,6 +309,9 @@ func (m *Machine) ProcessError(ns *model.NodeState, err error, now time.Time) Ev
 				t := now
 				ns.DegradedSince = &t
 			}
+			alertAt := now
+			ns.LastAlertAt = &alertAt
+			ns.ReminderCount = 0
 			return Event{
 				Type:          EventUnreachable,
 				NodeID:        ns.NodeID,
@@ -241,6 +325,157 @@ func (m *Machine) ProcessError(ns *model.NodeState, err error, now time.Time) Ev
 	}
 
 	return Event{Type: EventNone}
+}
+
+// EvaluateReminder checks whether a node in DEGRADED or UNREACHABLE state should emit
+// a periodic reminder or an urgent score-drop alert. Intended for background monitor cycles only.
+func (m *Machine) EvaluateReminder(ns *model.NodeState, now time.Time) Event {
+	if ns == nil || ns.IsMuted(now) {
+		return Event{Type: EventNone}
+	}
+
+	switch ns.State {
+	case model.NodeStateDegraded:
+		// Skip if one check away from recovery or experiencing a transient API error.
+		if ns.ConsecutiveHealthy > 0 && ns.LastScore >= m.MinRoutingScore {
+			return Event{Type: EventNone}
+		}
+		if ns.ConsecutiveUnreachable > 0 {
+			return Event{Type: EventNone}
+		}
+
+		// Legacy state.json migration: backfill missing LastAlertAt/LastAlertScore.
+		if ns.LastAlertAt == nil {
+			if ns.DegradedSince != nil {
+				ref := *ns.DegradedSince
+				ns.LastAlertAt = &ref
+				if ns.LastAlertScore == 0 {
+					ns.LastAlertScore = ns.LastScore
+				}
+			} else {
+				t := now
+				ns.DegradedSince = &t
+				ns.LastAlertAt = &t
+				ns.LastAlertScore = ns.LastScore
+				return Event{Type: EventNone}
+			}
+		}
+
+		var downtime time.Duration
+		if ns.DegradedSince != nil {
+			downtime = now.Sub(*ns.DegradedSince)
+		}
+
+		// Urgent drop escalation before scheduled timer expires.
+		if m.UrgentDropDelta > 0 {
+			droppedSignificantly := (ns.LastAlertScore - ns.LastScore) + 1e-9 >= m.UrgentDropDelta
+			collapsedToZero := ns.LastAlertScore > 0 && ns.LastScore == 0
+			if droppedSignificantly || collapsedToZero {
+				prev := ns.LastAlertScore
+				t := now
+				ns.LastAlertAt = &t
+				ns.LastAlertScore = ns.LastScore
+				return Event{
+					Type:             EventUrgentDrop,
+					NodeID:           ns.NodeID,
+					PreviousState:    model.NodeStateDegraded,
+					CurrentState:     model.NodeStateDegraded,
+					Score:            ns.LastScore,
+					PreviousScore:    prev,
+					Threshold:        m.MinRoutingScore,
+					DowntimeDuration: downtime,
+					Timestamp:        now,
+				}
+			}
+		}
+
+		// Scheduled trend-aware reminder.
+		if len(m.ReminderSchedule) > 0 {
+			interval := m.nextReminderInterval(ns.ReminderCount)
+			if now.Sub(*ns.LastAlertAt) >= interval {
+				if ns.LastScore > ns.LastAlertScore+m.ReminderMinImprovement {
+					// Meaningful improvement: suppress reminder and advance baseline.
+					t := now
+					ns.LastAlertAt = &t
+					ns.LastAlertScore = ns.LastScore
+					return Event{Type: EventNone}
+				}
+				prev := ns.LastAlertScore
+				t := now
+				ns.LastAlertAt = &t
+				ns.LastAlertScore = ns.LastScore
+				ns.ReminderCount++
+				return Event{
+					Type:             EventStillDegraded,
+					NodeID:           ns.NodeID,
+					PreviousState:    model.NodeStateDegraded,
+					CurrentState:     model.NodeStateDegraded,
+					Score:            ns.LastScore,
+					PreviousScore:    prev,
+					Threshold:        m.MinRoutingScore,
+					DowntimeDuration: downtime,
+					Consecutive:      ns.ReminderCount,
+					Timestamp:        now,
+				}
+			}
+		}
+
+	case model.NodeStateUnreachable:
+		if ns.ConsecutiveHealthy > 0 {
+			return Event{Type: EventNone}
+		}
+
+		if ns.LastAlertAt == nil {
+			if ns.DegradedSince != nil {
+				ref := *ns.DegradedSince
+				ns.LastAlertAt = &ref
+			} else {
+				t := now
+				ns.DegradedSince = &t
+				ns.LastAlertAt = &t
+				return Event{Type: EventNone}
+			}
+		}
+
+		var downtime time.Duration
+		if ns.DegradedSince != nil {
+			downtime = now.Sub(*ns.DegradedSince)
+		}
+
+		if len(m.ReminderSchedule) > 0 {
+			interval := m.nextReminderInterval(ns.ReminderCount)
+			if now.Sub(*ns.LastAlertAt) >= interval {
+				t := now
+				ns.LastAlertAt = &t
+				ns.ReminderCount++
+				return Event{
+					Type:             EventStillUnreachable,
+					NodeID:           ns.NodeID,
+					PreviousState:    model.NodeStateUnreachable,
+					CurrentState:     model.NodeStateUnreachable,
+					DowntimeDuration: downtime,
+					Consecutive:      ns.ReminderCount,
+					Timestamp:        now,
+				}
+			}
+		}
+	}
+
+	return Event{Type: EventNone}
+}
+
+func (m *Machine) nextReminderInterval(reminderCount int) time.Duration {
+	if len(m.ReminderSchedule) == 0 {
+		return 0
+	}
+	idx := reminderCount
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(m.ReminderSchedule) {
+		idx = len(m.ReminderSchedule) - 1
+	}
+	return m.ReminderSchedule[idx]
 }
 
 func formatDuration(d time.Duration) string {

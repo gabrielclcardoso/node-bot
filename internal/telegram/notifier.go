@@ -36,10 +36,13 @@ func (n *Notifier) SendBatch(ctx context.Context, events []state.Event) error {
 	}
 
 	allRecovered := true
+	allReminders := true
 	for _, ev := range events {
 		if ev.Type != state.EventRecovered {
 			allRecovered = false
-			break
+		}
+		if ev.Type != state.EventStillDegraded && ev.Type != state.EventStillUnreachable {
+			allReminders = false
 		}
 	}
 
@@ -47,9 +50,12 @@ func (n *Notifier) SendBatch(ctx context.Context, events []state.Event) error {
 	if len(events) == 1 {
 		sb.WriteString(events[0].Message())
 	} else {
-		if allRecovered {
+		switch {
+		case allRecovered:
 			sb.WriteString(fmt.Sprintf("✅ <b>Recovered (%d):</b>\n", len(events)))
-		} else {
+		case allReminders:
+			sb.WriteString(fmt.Sprintf("🔁 <b>Reminders (%d):</b>\n", len(events)))
+		default:
 			sb.WriteString(fmt.Sprintf("🚨 <b>Alerts (%d):</b>\n", len(events)))
 		}
 		for i, ev := range events {

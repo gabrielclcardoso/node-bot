@@ -437,3 +437,224 @@ func TestOutageResetsDegradedCount(t *testing.T) {
 		t.Errorf("expected ConsecutiveDegraded=1, got: %d", ns.ConsecutiveDegraded)
 	}
 }
+
+func TestEvaluateReminderEscalatingAndFixedAndDisabled(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	t.Run("default escalating backoff 1h -> 3h -> 6h", func(t *testing.T) {
+		m := NewMachine(0.95)
+		ns := &model.NodeState{NodeID: 3182, State: model.NodeStateHealthy}
+
+		// Transition to DEGRADED at t0+15m
+		m.ProcessCheck(ns, 0.85, nil, t0)
+		evInit := m.ProcessCheck(ns, 0.85, nil, t0.Add(15*time.Minute))
+		if evInit.Type != EventDegraded {
+			t.Fatalf("expected EventDegraded, got %s", evInit.Type)
+		}
+
+		// Before 1h: no reminder
+		if ev := m.EvaluateReminder(ns, t0.Add(1*time.Hour)); ev.Type != EventNone {
+			t.Fatalf("expected EventNone before 1h, got %s", ev.Type)
+		}
+
+		// At +1h (1h15m from t0): 1st reminder
+		r1Time := t0.Add(1*time.Hour + 15*time.Minute)
+		ev1 := m.EvaluateReminder(ns, r1Time)
+		if ev1.Type != EventStillDegraded || ns.ReminderCount != 1 {
+			t.Fatalf("expected 1st EventStillDegraded, got %s (count=%d)", ev1.Type, ns.ReminderCount)
+		}
+		if !strings.Contains(ev1.Message(), "STILL DEGRADED") || !strings.Contains(ev1.Message(), "→ stalled") {
+			t.Errorf("unexpected reminder message: %s", ev1.Message())
+		}
+
+		// At +2h from r1: no reminder yet (needs 3h)
+		if ev := m.EvaluateReminder(ns, r1Time.Add(2*time.Hour)); ev.Type != EventNone {
+			t.Fatalf("expected EventNone before 3h interval, got %s", ev.Type)
+		}
+
+		// At +3h from r1 with slight drop: 2nd reminder
+		r2Time := r1Time.Add(3 * time.Hour)
+		m.ProcessCheck(ns, 0.82, nil, r2Time)
+		ev2 := m.EvaluateReminder(ns, r2Time)
+		if ev2.Type != EventStillDegraded || ns.ReminderCount != 2 {
+			t.Fatalf("expected 2nd EventStillDegraded, got %s (count=%d)", ev2.Type, ns.ReminderCount)
+		}
+		if !strings.Contains(ev2.Message(), "↘ from 0.8500") {
+			t.Errorf("expected downward trend in message, got: %s", ev2.Message())
+		}
+
+		// At +5h from r2: no reminder yet (needs 6h)
+		if ev := m.EvaluateReminder(ns, r2Time.Add(5*time.Hour)); ev.Type != EventNone {
+			t.Fatalf("expected EventNone before 6h interval, got %s", ev.Type)
+		}
+
+		// At +6h from r2: 3rd reminder, and still capped at 6h thereafter
+		r3Time := r2Time.Add(6 * time.Hour)
+		ev3 := m.EvaluateReminder(ns, r3Time)
+		if ev3.Type != EventStillDegraded || ns.ReminderCount != 3 {
+			t.Fatalf("expected 3rd EventStillDegraded, got %s (count=%d)", ev3.Type, ns.ReminderCount)
+		}
+		if ev := m.EvaluateReminder(ns, r3Time.Add(6*time.Hour)); ev.Type != EventStillDegraded || ns.ReminderCount != 4 {
+			t.Fatalf("expected 4th EventStillDegraded after capped 6h, got %s (count=%d)", ev.Type, ns.ReminderCount)
+		}
+	})
+
+	t.Run("fixed interval 3h", func(t *testing.T) {
+		m := NewMachine(0.95, WithReminderSchedule([]time.Duration{3 * time.Hour}))
+		ns := &model.NodeState{NodeID: 3182, State: model.NodeStateHealthy}
+		m.ProcessCheck(ns, 0.85, nil, t0)
+		m.ProcessCheck(ns, 0.85, nil, t0.Add(15*time.Minute))
+
+		if ev := m.EvaluateReminder(ns, t0.Add(2*time.Hour)); ev.Type != EventNone {
+			t.Fatalf("expected EventNone before 3h, got %s", ev.Type)
+		}
+		if ev := m.EvaluateReminder(ns, t0.Add(3*time.Hour+15*time.Minute)); ev.Type != EventStillDegraded {
+			t.Fatalf("expected EventStillDegraded at 3h, got %s", ev.Type)
+		}
+	})
+
+	t.Run("disabled schedule", func(t *testing.T) {
+		m := NewMachine(0.95, WithReminderSchedule(nil), WithUrgentDropDelta(0))
+		ns := &model.NodeState{NodeID: 3182, State: model.NodeStateHealthy}
+		m.ProcessCheck(ns, 0.85, nil, t0)
+		m.ProcessCheck(ns, 0.85, nil, t0.Add(15*time.Minute))
+		if ev := m.EvaluateReminder(ns, t0.Add(24*time.Hour)); ev.Type != EventNone {
+			t.Fatalf("expected EventNone when schedule disabled, got %s", ev.Type)
+		}
+	})
+}
+
+func TestEvaluateReminderTrendSuppressionAndStall(t *testing.T) {
+	m := NewMachine(0.95, WithReminderSchedule([]time.Duration{3 * time.Hour}))
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	ns := &model.NodeState{NodeID: 4055, State: model.NodeStateHealthy}
+
+	m.ProcessCheck(ns, 0.75, nil, t0)
+	m.ProcessCheck(ns, 0.75, nil, t0.Add(15*time.Minute))
+
+	// Score improves meaningfully (0.75 -> 0.88) by +3h: suppress reminder and advance baseline
+	t1 := t0.Add(3*time.Hour + 15*time.Minute)
+	m.ProcessCheck(ns, 0.88, nil, t1)
+	if ev := m.EvaluateReminder(ns, t1); ev.Type != EventNone {
+		t.Fatalf("expected improving trend to suppress reminder, got %s", ev.Type)
+	}
+	if ns.LastAlertScore != 0.88 || ns.ReminderCount != 0 || ns.LastAlertAt == nil || !ns.LastAlertAt.Equal(t1) {
+		t.Fatalf("expected baseline to advance without incrementing ReminderCount, got %+v", ns)
+	}
+
+	// Score then stalls at 0.88 for the next 3h: reminder should fire now
+	t2 := t1.Add(3 * time.Hour)
+	m.ProcessCheck(ns, 0.88, nil, t2)
+	ev := m.EvaluateReminder(ns, t2)
+	if ev.Type != EventStillDegraded || ev.Score != 0.88 || ev.PreviousScore != 0.88 {
+		t.Fatalf("expected stalled EventStillDegraded at 0.88, got %+v", ev)
+	}
+}
+
+func TestEvaluateReminderUrgentDrop(t *testing.T) {
+	m := NewMachine(0.95)
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	ns := &model.NodeState{NodeID: 3182, State: model.NodeStateHealthy}
+
+	m.ProcessCheck(ns, 0.90, nil, t0)
+	m.ProcessCheck(ns, 0.90, nil, t0.Add(15*time.Minute))
+
+	// Sudden 0.15 drop (0.90 -> 0.75) within 15m (before 1h timer)
+	t1 := t0.Add(30 * time.Minute)
+	m.ProcessCheck(ns, 0.75, nil, t1)
+	ev := m.EvaluateReminder(ns, t1)
+	if ev.Type != EventUrgentDrop {
+		t.Fatalf("expected EventUrgentDrop, got %s", ev.Type)
+	}
+	if !strings.Contains(ev.Message(), "SCORE DROP") || !strings.Contains(ev.Message(), "↘ from 0.9000") {
+		t.Errorf("unexpected urgent drop message: %s", ev.Message())
+	}
+	if ns.ReminderCount != 0 {
+		t.Errorf("urgent drop should not increment ReminderCount, got %d", ns.ReminderCount)
+	}
+
+	// Collapse to 0.0000 even if delta < 0.15 (e.g. 0.10 -> 0.0)
+	ns.LastAlertScore = 0.10
+	t2 := t1.Add(15 * time.Minute)
+	m.ProcessCheck(ns, 0.0, nil, t2)
+	evZero := m.EvaluateReminder(ns, t2)
+	if evZero.Type != EventUrgentDrop || evZero.Score != 0.0 {
+		t.Fatalf("expected EventUrgentDrop on collapse to 0.0, got %+v", evZero)
+	}
+
+	// Staying at 0.0000 on next cycle must NOT repeatedly fire urgent drop
+	t3 := t2.Add(15 * time.Minute)
+	m.ProcessCheck(ns, 0.0, nil, t3)
+	if evRepeat := m.EvaluateReminder(ns, t3); evRepeat.Type != EventNone {
+		t.Fatalf("expected no repeated urgent drop while staying at 0.0, got %s", evRepeat.Type)
+	}
+}
+
+func TestEvaluateReminderUnreachableMuteRecoveryAndEdgeCases(t *testing.T) {
+	m := NewMachine(0.95)
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	ns := &model.NodeState{NodeID: 777, State: model.NodeStateHealthy}
+
+	// Transition to UNREACHABLE
+	for i := 0; i < 3; i++ {
+		m.ProcessCheck(ns, 0, nym.ErrAPIUnavailable, t0.Add(time.Duration(i)*15*time.Minute))
+	}
+	if ns.State != model.NodeStateUnreachable || ns.LastAlertAt == nil {
+		t.Fatalf("expected UNREACHABLE with LastAlertAt set, got %+v", ns)
+	}
+
+	// Reminder after 1h
+	tRem := ns.LastAlertAt.Add(1 * time.Hour)
+	ev := m.EvaluateReminder(ns, tRem)
+	if ev.Type != EventStillUnreachable {
+		t.Fatalf("expected EventStillUnreachable, got %s", ev.Type)
+	}
+	if !strings.Contains(ev.Message(), "STILL UNREACHABLE") {
+		t.Errorf("unexpected unreachable reminder msg: %s", ev.Message())
+	}
+
+	// MutedUntil suppresses reminder until expired
+	muteEnd := tRem.Add(4 * time.Hour)
+	ns.MutedUntil = &muteEnd
+	if evMuted := m.EvaluateReminder(ns, tRem.Add(3*time.Hour)); evMuted.Type != EventNone {
+		t.Fatalf("expected EventNone while muted, got %s", evMuted.Type)
+	}
+	// After mute expires (and 3h schedule elapsed), reminder resumes
+	if evAfter := m.EvaluateReminder(ns, muteEnd.Add(1*time.Minute)); evAfter.Type != EventStillUnreachable {
+		t.Fatalf("expected reminder after mute expires, got %s", evAfter.Type)
+	}
+
+	// Recovery clears reminder, mute, and ack fields
+	ns.AckedUntilRecovery = true
+	m.ProcessCheck(ns, 0.99, nil, muteEnd.Add(15*time.Minute))
+	// 1 check away from recovery: EvaluateReminder skips while ConsecutiveHealthy > 0
+	if evPendingRec := m.EvaluateReminder(ns, muteEnd.Add(5*time.Hour)); evPendingRec.Type != EventNone {
+		t.Fatalf("expected EventNone when 1 check away from recovery, got %s", evPendingRec.Type)
+	}
+	evRec := m.ProcessCheck(ns, 0.99, nil, muteEnd.Add(30*time.Minute))
+	if evRec.Type != EventRecovered {
+		t.Fatalf("expected EventRecovered, got %s", evRec.Type)
+	}
+	if ns.LastAlertAt != nil || ns.LastAlertScore != 0 || ns.ReminderCount != 0 || ns.MutedUntil != nil || ns.AckedUntilRecovery {
+		t.Fatalf("expected recovery to clear all reminder/mute fields, got %+v", ns)
+	}
+
+	// Legacy state.json migration (DegradedSince set, LastAlertAt nil)
+	degSince := t0.Add(-2 * time.Hour)
+	legacy := &model.NodeState{
+		NodeID:        888,
+		State:         model.NodeStateDegraded,
+		LastScore:     0.80,
+		DegradedSince: &degSince,
+	}
+	evLegacy := m.EvaluateReminder(legacy, t0)
+	if evLegacy.Type != EventStillDegraded {
+		t.Fatalf("expected legacy degraded node to emit reminder, got %s", evLegacy.Type)
+	}
+
+	// Transient API outage on DEGRADED node skips reminder until score refreshes
+	legacy.ConsecutiveUnreachable = 1
+	if evTransient := m.EvaluateReminder(legacy, t0.Add(10*time.Hour)); evTransient.Type != EventNone {
+		t.Fatalf("expected EventNone during transient API error, got %s", evTransient.Type)
+	}
+}

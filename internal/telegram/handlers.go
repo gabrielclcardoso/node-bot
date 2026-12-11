@@ -14,6 +14,7 @@ import (
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext"
+	"github.com/gabrielclcardoso/node-bot/internal/config"
 	"github.com/gabrielclcardoso/node-bot/internal/model"
 	"github.com/gabrielclcardoso/node-bot/internal/nym"
 )
@@ -25,6 +26,9 @@ const HelpMessage = `🤖 <b>Nym Node Bot</b>
 • <code>/list</code> — Watchlist summary
 • <code>/status [id]</code> — Live check
 • <code>/saturation [id]</code> — Stake info
+• <code>/mute &lt;id&gt; [dur]</code> — Mute reminders
+• <code>/ack &lt;id...&gt;</code> — Mute until recovery
+• <code>/unmute &lt;id...&gt;</code> — Resume reminders
 • <code>/help</code> — Show commands`
 
 // statusEmoji returns a colorblind-friendly, shape-distinct emoji for a node status.
@@ -195,6 +199,7 @@ func (bot *Bot) HandleList(b *gotgbot.Bot, ctx *ext.Context) error {
 	reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	now := time.Now().UTC()
 	var lines []string
 	for _, nodeID := range watchlist {
 		ns, hasState := bot.storage.GetNodeState(nodeID)
@@ -212,7 +217,12 @@ func (bot *Bot) HandleList(b *gotgbot.Bot, ctx *ext.Context) error {
 			satStr = fmt.Sprintf("%.2f%%", satInfo.SaturationPercent)
 		}
 
-		lines = append(lines, fmt.Sprintf("%s <b>#%d</b>: <code>%s</code> | <code>%s</code>", emoji, nodeID, scoreStr, satStr))
+		muteBadge := ""
+		if hasState && ns.IsMuted(now) {
+			muteBadge = " 🔇"
+		}
+
+		lines = append(lines, fmt.Sprintf("%s <b>#%d</b>: <code>%s</code> | <code>%s</code>%s", emoji, nodeID, scoreStr, satStr, muteBadge))
 	}
 
 	msg := fmt.Sprintf("📋 <b>Nodes (%d)</b> — <i>Score | Sat</i>\n\n%s", len(watchlist), strings.Join(lines, "\n"))
@@ -263,7 +273,7 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 			satStr = fmt.Sprintf("%.2f%%", satInfo.SaturationPercent)
 		}
 
-		var emoji, stateStr string
+		var emoji, stateStr, muteBadge string
 		if bot.storage.GetState().HasWatchlist(nodeID) {
 			_ = bot.storage.UpdateNodeState(nodeID, func(ns *model.NodeState) {
 				bot.stateMach.ProcessCheck(ns, score, scoreErr, now)
@@ -271,6 +281,9 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 			ns, _ := bot.storage.GetNodeState(nodeID)
 			stateStr = string(ns.State)
 			emoji = statusEmoji(ns.State)
+			if ns.IsMuted(now) {
+				muteBadge = " 🔇"
+			}
 		} else {
 			status := model.NodeStateDegraded
 			if score >= bot.cfg.MinRoutingScore {
@@ -286,11 +299,11 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 		}
 
 		msg := fmt.Sprintf(
-			"📊 <b>#%d</b> (%s <b>%s</b>)\n"+
+			"📊 <b>#%d</b> (%s <b>%s</b>%s)\n"+
 				"• Score: <code>%.4f</code> (min %.2f)\n"+
 				"• Sat: <code>%s</code> | Role: <code>%s</code>\n"+
 				"• Time: %s",
-			nodeID, emoji, stateStr, score, bot.cfg.MinRoutingScore, satStr, html.EscapeString(role),
+			nodeID, emoji, stateStr, muteBadge, score, bot.cfg.MinRoutingScore, satStr, html.EscapeString(role),
 			now.Format("15:04:05 UTC"),
 		)
 		return sendReply(b, ctx.EffectiveChat.Id, msg)
@@ -382,7 +395,12 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 			scoreStr = "err"
 		}
 
-		lines = append(lines, fmt.Sprintf("%s <b>#%d</b>: <code>%s</code> | <code>%s</code>", emoji, res.nodeID, scoreStr, satStr))
+		muteBadge := ""
+		if res.ns.IsMuted(now) {
+			muteBadge = " 🔇"
+		}
+
+		lines = append(lines, fmt.Sprintf("%s <b>#%d</b>: <code>%s</code> | <code>%s</code>%s", emoji, res.nodeID, scoreStr, satStr, muteBadge))
 	}
 
 	_ = bot.storage.UpdateState(func(s *model.State) {
@@ -496,6 +514,138 @@ func (bot *Bot) HandleSaturation(b *gotgbot.Bot, ctx *ext.Context) error {
 
 	msg := fmt.Sprintf("💰 <b>Saturation (%d)</b>\n\n%s", len(watchlist), strings.Join(lines, "\n"))
 	return sendReply(b, ctx.EffectiveChat.Id, msg)
+}
+
+func parseNodeIDArg(arg string) (uint32, string, bool) {
+	trimmed := strings.TrimSpace(arg)
+	displayArg := trimmed
+	if len(displayArg) > 32 {
+		displayArg = displayArg[:32] + "..."
+	}
+	nodeID64, err := strconv.ParseUint(trimmed, 10, 32)
+	if err != nil || nodeID64 == 0 {
+		return 0, displayArg, false
+	}
+	return uint32(nodeID64), displayArg, true
+}
+
+// HandleMute processes the /mute <node_id> [duration] command.
+func (bot *Bot) HandleMute(b *gotgbot.Bot, ctx *ext.Context) error {
+	if ctx == nil || ctx.EffectiveChat == nil {
+		return nil
+	}
+
+	args := getCommandArgs(ctx)
+	if len(args) == 0 {
+		return sendReply(b, ctx.EffectiveChat.Id, "⚠️ <b>Usage:</b> <code>/mute &lt;id&gt; [duration]</code>\nExamples: <code>/mute 3182 12h</code> or <code>/mute 3182</code>")
+	}
+
+	nodeID, displayArg, ok := parseNodeIDArg(args[0])
+	if !ok {
+		return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid ID <code>%s</code>", html.EscapeString(displayArg)))
+	}
+
+	if !bot.storage.GetState().HasWatchlist(nodeID) {
+		return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("ℹ️ <b>#%d</b> not in watchlist.", nodeID))
+	}
+
+	if len(args) > 1 {
+		durStr := strings.TrimSpace(args[1])
+		dur, err := config.ParseDuration(durStr)
+		if err != nil || dur <= 0 {
+			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid duration <code>%s</code> (e.g. <code>3h</code>, <code>12h</code>, <code>1d</code>)", html.EscapeString(durStr)))
+		}
+		until := time.Now().UTC().Add(dur)
+		if err := bot.storage.UpdateNodeState(nodeID, func(ns *model.NodeState) {
+			ns.MutedUntil = &until
+			ns.AckedUntilRecovery = false
+		}); err != nil {
+			return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> save error: %s", nodeID, html.EscapeString(err.Error())))
+		}
+		return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("🔇 Muted <b>#%d</b> for <code>%s</code> (until %s, or recovery)", nodeID, html.EscapeString(durStr), until.Format("Jan 2 15:04 UTC")))
+	}
+
+	if err := bot.storage.UpdateNodeState(nodeID, func(ns *model.NodeState) {
+		ns.AckedUntilRecovery = true
+		ns.MutedUntil = nil
+	}); err != nil {
+		return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> save error: %s", nodeID, html.EscapeString(err.Error())))
+	}
+	return sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("🔇 Acknowledged <b>#%d</b> (reminders muted until recovery)", nodeID))
+}
+
+// HandleAck processes the /ack <node_id...> command, muting reminders until recovery.
+func (bot *Bot) HandleAck(b *gotgbot.Bot, ctx *ext.Context) error {
+	if ctx == nil || ctx.EffectiveChat == nil {
+		return nil
+	}
+
+	args := getCommandArgs(ctx)
+	if len(args) == 0 {
+		return sendReply(b, ctx.EffectiveChat.Id, "⚠️ <b>Usage:</b> <code>/ack &lt;id...&gt;</code>")
+	}
+
+	for _, arg := range args {
+		nodeID, displayArg, ok := parseNodeIDArg(arg)
+		if !ok {
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid ID <code>%s</code>", html.EscapeString(displayArg)))
+			continue
+		}
+
+		if !bot.storage.GetState().HasWatchlist(nodeID) {
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("ℹ️ <b>#%d</b> not in watchlist.", nodeID))
+			continue
+		}
+
+		if err := bot.storage.UpdateNodeState(nodeID, func(ns *model.NodeState) {
+			ns.AckedUntilRecovery = true
+			ns.MutedUntil = nil
+		}); err != nil {
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> save error: %s", nodeID, html.EscapeString(err.Error())))
+			continue
+		}
+
+		_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("🔇 Acknowledged <b>#%d</b> (reminders muted until recovery)", nodeID))
+	}
+
+	return nil
+}
+
+// HandleUnmute processes the /unmute <node_id...> command, clearing any active mute or acknowledgement.
+func (bot *Bot) HandleUnmute(b *gotgbot.Bot, ctx *ext.Context) error {
+	if ctx == nil || ctx.EffectiveChat == nil {
+		return nil
+	}
+
+	args := getCommandArgs(ctx)
+	if len(args) == 0 {
+		return sendReply(b, ctx.EffectiveChat.Id, "⚠️ <b>Usage:</b> <code>/unmute &lt;id...&gt;</code>")
+	}
+
+	for _, arg := range args {
+		nodeID, displayArg, ok := parseNodeIDArg(arg)
+		if !ok {
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ Invalid ID <code>%s</code>", html.EscapeString(displayArg)))
+			continue
+		}
+
+		if !bot.storage.GetState().HasWatchlist(nodeID) {
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("ℹ️ <b>#%d</b> not in watchlist.", nodeID))
+			continue
+		}
+
+		if err := bot.storage.UpdateNodeState(nodeID, func(ns *model.NodeState) {
+			ns.MutedUntil = nil
+			ns.AckedUntilRecovery = false
+		}); err != nil {
+			_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("❌ <b>#%d</b> save error: %s", nodeID, html.EscapeString(err.Error())))
+			continue
+		}
+
+		_ = sendReply(b, ctx.EffectiveChat.Id, fmt.Sprintf("🔔 Unmuted <b>#%d</b>", nodeID))
+	}
+
+	return nil
 }
 
 // HandleHelp processes the /help and /start commands.

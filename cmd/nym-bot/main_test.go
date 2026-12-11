@@ -477,6 +477,9 @@ func TestDeployFilesVerification(t *testing.T) {
 		"DATA_PATH",
 		"CHECK_INTERVAL",
 		"MIN_ROUTING_SCORE",
+		"REMINDER_INTERVAL",
+		"REMINDER_MIN_IMPROVEMENT",
+		"URGENT_DROP_DELTA",
 		"NYM_API_URL",
 		"MAX_WORKERS",
 		"LOG_LEVEL",
@@ -494,6 +497,10 @@ func TestDeployFilesVerification(t *testing.T) {
 	t.Setenv("DATA_PATH", "")
 	t.Setenv("CHECK_INTERVAL", "")
 	t.Setenv("MIN_ROUTING_SCORE", "")
+	t.Setenv("REMINDER_INTERVAL", "")
+	t.Setenv("REMINDER_SCHEDULE", "")
+	t.Setenv("REMINDER_MIN_IMPROVEMENT", "")
+	t.Setenv("URGENT_DROP_DELTA", "")
 	t.Setenv("NYM_API_URL", "")
 	t.Setenv("MAX_WORKERS", "")
 	t.Setenv("LOG_LEVEL", "")
@@ -550,5 +557,86 @@ func TestBinaryCLIExecution(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "TELEGRAM_BOT_TOKEN is required") {
 		t.Fatalf("expected TELEGRAM_BOT_TOKEN error, got: %s", string(out))
+	}
+}
+
+func TestRunCheckCycleRemindersMuteAndRecovery(t *testing.T) {
+	var nodeScore atomic.Value
+	nodeScore.Store(0.80)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/nym-nodes/annotation/100", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{
+			"node_id": 100,
+			"annotation": {
+				"last_24h_performance": "%.2f",
+				"current_role": "entry"
+			}
+		}`, nodeScore.Load().(float64))
+	})
+
+	app, mockTg, server := setupTestApp(t, mux)
+	defer server.Close()
+
+	if err := app.store.AddWatchlistNode(100); err != nil {
+		t.Fatalf("failed to add node: %v", err)
+	}
+
+	// Seed node in DEGRADED state with an expired LastAlertAt so next check cycle fires a reminder
+	past := time.Now().UTC().Add(-2 * time.Hour)
+	if err := app.store.UpdateNodeState(100, func(ns *model.NodeState) {
+		ns.State = model.NodeStateDegraded
+		ns.LastScore = 0.80
+		ns.ConsecutiveDegraded = 2
+		ns.DegradedSince = &past
+		ns.LastAlertAt = &past
+		ns.LastAlertScore = 0.80
+	}); err != nil {
+		t.Fatalf("failed to seed degraded node: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Cycle dispatches STILL DEGRADED reminder
+	events, err := runCheckCycle(ctx, app.cfg, app.store, app.nymClient, app.stateMach, app.tgBot.Notifier())
+	if err != nil {
+		t.Fatalf("reminder cycle failed: %v", err)
+	}
+	if len(events) != 1 || events[0].Type != state.EventStillDegraded {
+		t.Fatalf("expected 1 EventStillDegraded, got %+v", events)
+	}
+	if msgs := mockTg.getMessages(); len(msgs) != 1 || !strings.Contains(msgs[0], "STILL DEGRADED") {
+		t.Fatalf("expected STILL DEGRADED message, got %v", msgs)
+	}
+
+	// 2. Mute node and backdate LastAlertAt: cycle must suppress reminder
+	expired := time.Now().UTC().Add(-10 * time.Hour)
+	futureMute := time.Now().UTC().Add(4 * time.Hour)
+	_ = app.store.UpdateNodeState(100, func(ns *model.NodeState) {
+		ns.LastAlertAt = &expired
+		ns.MutedUntil = &futureMute
+	})
+	events, err = runCheckCycle(ctx, app.cfg, app.store, app.nymClient, app.stateMach, app.tgBot.Notifier())
+	if err != nil {
+		t.Fatalf("muted cycle failed: %v", err)
+	}
+	if len(events) != 0 || len(mockTg.getMessages()) != 1 {
+		t.Fatalf("expected muted node to suppress reminder, events=%+v msgs=%d", events, len(mockTg.getMessages()))
+	}
+
+	// 3. Two healthy checks recover node and clear MutedUntil
+	nodeScore.Store(0.99)
+	_, _ = runCheckCycle(ctx, app.cfg, app.store, app.nymClient, app.stateMach, app.tgBot.Notifier())
+	events, err = runCheckCycle(ctx, app.cfg, app.store, app.nymClient, app.stateMach, app.tgBot.Notifier())
+	if err != nil {
+		t.Fatalf("recovery cycle failed: %v", err)
+	}
+	if len(events) != 1 || events[0].Type != state.EventRecovered {
+		t.Fatalf("expected EventRecovered, got %+v", events)
+	}
+	ns, _ := app.store.GetNodeState(100)
+	if ns.MutedUntil != nil || ns.AckedUntilRecovery || ns.LastAlertAt != nil || ns.ReminderCount != 0 {
+		t.Fatalf("expected recovery to clear mute and reminder metadata, got %+v", ns)
 	}
 }

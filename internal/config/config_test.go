@@ -18,6 +18,9 @@ func clearEnv(t *testing.T) {
 		"NYM_API_URL", "API",
 		"MAX_WORKERS", "WORKERS",
 		"LOG_LEVEL", "LEVEL",
+		"REMINDER_INTERVAL", "REMINDER_SCHEDULE",
+		"REMINDER_MIN_IMPROVEMENT",
+		"URGENT_DROP_DELTA",
 	}
 	for _, k := range keys {
 		_ = os.Unsetenv(k)
@@ -57,6 +60,21 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if cfg.LogLevel != DefaultLogLevel {
 		t.Errorf("expected default log level %s, got %s", DefaultLogLevel, cfg.LogLevel)
+	}
+	wantSched := DefaultReminderSchedule()
+	if len(cfg.ReminderSchedule) != len(wantSched) {
+		t.Fatalf("expected default reminder schedule %v, got %v", wantSched, cfg.ReminderSchedule)
+	}
+	for i := range wantSched {
+		if cfg.ReminderSchedule[i] != wantSched[i] {
+			t.Errorf("reminder schedule[%d] = %v, want %v", i, cfg.ReminderSchedule[i], wantSched[i])
+		}
+	}
+	if cfg.ReminderMinImprovement != DefaultReminderMinImprovement {
+		t.Errorf("expected default min improvement %f, got %f", DefaultReminderMinImprovement, cfg.ReminderMinImprovement)
+	}
+	if cfg.UrgentDropDelta != DefaultUrgentDropDelta {
+		t.Errorf("expected default urgent drop delta %f, got %f", DefaultUrgentDropDelta, cfg.UrgentDropDelta)
 	}
 }
 
@@ -301,6 +319,97 @@ func TestConfigValidationErrors(t *testing.T) {
 			_, err := Load("")
 			if err == nil {
 				t.Errorf("expected error for case %q, but got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestReminderConfigParsingAndValidation(t *testing.T) {
+	t.Run("escalating schedule and custom thresholds", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("TELEGRAM_BOT_TOKEN", "tok")
+		t.Setenv("TELEGRAM_CHAT_ID", "100")
+		t.Setenv("REMINDER_INTERVAL", "30m, 2h, 1d")
+		t.Setenv("REMINDER_MIN_IMPROVEMENT", "0.02")
+		t.Setenv("URGENT_DROP_DELTA", "0.20")
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []time.Duration{30 * time.Minute, 2 * time.Hour, 24 * time.Hour}
+		if len(cfg.ReminderSchedule) != len(want) {
+			t.Fatalf("got schedule %v, want %v", cfg.ReminderSchedule, want)
+		}
+		for i := range want {
+			if cfg.ReminderSchedule[i] != want[i] {
+				t.Errorf("schedule[%d] = %v, want %v", i, cfg.ReminderSchedule[i], want[i])
+			}
+		}
+		if cfg.ReminderMinImprovement != 0.02 {
+			t.Errorf("ReminderMinImprovement = %f, want 0.02", cfg.ReminderMinImprovement)
+		}
+		if cfg.UrgentDropDelta != 0.20 {
+			t.Errorf("UrgentDropDelta = %f, want 0.20", cfg.UrgentDropDelta)
+		}
+	})
+
+	t.Run("fixed interval via REMINDER_SCHEDULE alias", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("TELEGRAM_BOT_TOKEN", "tok")
+		t.Setenv("TELEGRAM_CHAT_ID", "100")
+		t.Setenv("REMINDER_SCHEDULE", "3h")
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cfg.ReminderSchedule) != 1 || cfg.ReminderSchedule[0] != 3*time.Hour {
+			t.Errorf("got schedule %v, want [3h]", cfg.ReminderSchedule)
+		}
+	})
+
+	for _, disableVal := range []string{"0", "off", "OFF", "false", "disabled"} {
+		t.Run("disable_"+disableVal, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("TELEGRAM_BOT_TOKEN", "tok")
+			t.Setenv("TELEGRAM_CHAT_ID", "100")
+			t.Setenv("REMINDER_INTERVAL", disableVal)
+
+			cfg, err := Load("")
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", disableVal, err)
+			}
+			if len(cfg.ReminderSchedule) != 0 {
+				t.Errorf("expected empty schedule for %q, got %v", disableVal, cfg.ReminderSchedule)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		env  map[string]string
+	}{
+		{"invalid duration", map[string]string{"REMINDER_INTERVAL": "abc"}},
+		{"negative interval", map[string]string{"REMINDER_INTERVAL": "-1h"}},
+		{"zero entry in list", map[string]string{"REMINDER_INTERVAL": "1h,0"}},
+		{"trailing comma", map[string]string{"REMINDER_INTERVAL": "1h,"}},
+		{"min improvement negative", map[string]string{"REMINDER_MIN_IMPROVEMENT": "-0.01"}},
+		{"min improvement > 1", map[string]string{"REMINDER_MIN_IMPROVEMENT": "1.2"}},
+		{"urgent drop negative", map[string]string{"URGENT_DROP_DELTA": "-0.1"}},
+		{"urgent drop > 1", map[string]string{"URGENT_DROP_DELTA": "1.5"}},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("TELEGRAM_BOT_TOKEN", "tok")
+			t.Setenv("TELEGRAM_CHAT_ID", "100")
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if _, err := Load(""); err == nil {
+				t.Errorf("expected error for %s, got nil", tc.name)
 			}
 		})
 	}

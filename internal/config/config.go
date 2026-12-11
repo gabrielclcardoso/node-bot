@@ -13,24 +13,34 @@ import (
 )
 
 const (
-	DefaultDataPath        = "data/state.json"
-	DefaultCheckInterval   = 15 * time.Minute
-	DefaultMinRoutingScore = 0.95
-	DefaultNymAPIURL       = "https://validator.nymtech.net"
-	DefaultMaxWorkers      = 3
-	DefaultLogLevel        = "INFO"
+	DefaultDataPath               = "data/state.json"
+	DefaultCheckInterval          = 15 * time.Minute
+	DefaultMinRoutingScore        = 0.95
+	DefaultNymAPIURL              = "https://validator.nymtech.net"
+	DefaultMaxWorkers             = 3
+	DefaultLogLevel               = "INFO"
+	DefaultReminderMinImprovement = 0.01
+	DefaultUrgentDropDelta        = 0.15
 )
+
+// DefaultReminderSchedule returns the default escalating backoff schedule (1h -> 3h -> 6h).
+func DefaultReminderSchedule() []time.Duration {
+	return []time.Duration{1 * time.Hour, 3 * time.Hour, 6 * time.Hour}
+}
 
 // Config holds the application configuration loaded from environment variables and .env files.
 type Config struct {
-	TelegramToken   string        `json:"telegram_token"`
-	TelegramChatID  int64         `json:"telegram_chat_id"`
-	DataPath        string        `json:"data_path"`
-	CheckInterval   time.Duration `json:"check_interval"`
-	MinRoutingScore float64       `json:"min_routing_score"`
-	NymAPIURL       string        `json:"nym_api_url"`
-	MaxWorkers      int           `json:"max_workers"`
-	LogLevel        string        `json:"log_level"`
+	TelegramToken          string          `json:"telegram_token"`
+	TelegramChatID         int64           `json:"telegram_chat_id"`
+	DataPath               string          `json:"data_path"`
+	CheckInterval          time.Duration   `json:"check_interval"`
+	MinRoutingScore        float64         `json:"min_routing_score"`
+	NymAPIURL              string          `json:"nym_api_url"`
+	MaxWorkers             int             `json:"max_workers"`
+	LogLevel               string          `json:"log_level"`
+	ReminderSchedule       []time.Duration `json:"reminder_schedule"`
+	ReminderMinImprovement float64         `json:"reminder_min_improvement"`
+	UrgentDropDelta        float64         `json:"urgent_drop_delta"`
 }
 
 // Load reads configuration from process environment variables, with fallback to values in .env files.
@@ -81,11 +91,14 @@ func Load(envFiles ...string) (*Config, error) {
 	}
 
 	cfg := &Config{
-		DataPath:        DefaultDataPath,
-		CheckInterval:   DefaultCheckInterval,
-		MinRoutingScore: DefaultMinRoutingScore,
-		NymAPIURL:       DefaultNymAPIURL,
-		MaxWorkers:      DefaultMaxWorkers,
+		DataPath:               DefaultDataPath,
+		CheckInterval:          DefaultCheckInterval,
+		MinRoutingScore:        DefaultMinRoutingScore,
+		NymAPIURL:              DefaultNymAPIURL,
+		MaxWorkers:             DefaultMaxWorkers,
+		ReminderSchedule:       DefaultReminderSchedule(),
+		ReminderMinImprovement: DefaultReminderMinImprovement,
+		UrgentDropDelta:        DefaultUrgentDropDelta,
 	}
 
 	// Telegram Token
@@ -147,11 +160,91 @@ func Load(envFiles ...string) (*Config, error) {
 		cfg.LogLevel = strings.ToUpper(strings.TrimSpace(lvl))
 	}
 
+	// Reminder Schedule / Interval
+	if remStr := getEnv("REMINDER_INTERVAL", "REMINDER_SCHEDULE"); remStr != "" {
+		schedule, err := parseReminderSchedule(remStr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid REMINDER_INTERVAL '%s': %w", remStr, err)
+		}
+		cfg.ReminderSchedule = schedule
+	}
+
+	// Reminder Min Improvement
+	if impStr := getEnv("REMINDER_MIN_IMPROVEMENT"); impStr != "" {
+		imp, err := strconv.ParseFloat(impStr, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid REMINDER_MIN_IMPROVEMENT '%s': %w", impStr, err)
+		}
+		cfg.ReminderMinImprovement = imp
+	}
+
+	// Urgent Drop Delta
+	if dropStr := getEnv("URGENT_DROP_DELTA"); dropStr != "" {
+		drop, err := strconv.ParseFloat(dropStr, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid URGENT_DROP_DELTA '%s': %w", dropStr, err)
+		}
+		cfg.UrgentDropDelta = drop
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 
 	return cfg, nil
+}
+
+// ParseDuration parses a Go duration (e.g. "3h", "30m"), integer seconds (e.g. "900"),
+// or day duration (e.g. "1d", "2d").
+func ParseDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("duration cannot be empty")
+	}
+	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "D") {
+		numStr := strings.TrimSpace(s[:len(s)-1])
+		days, err := strconv.ParseFloat(numStr, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid day duration %q: %w", raw, err)
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	if dur, err := time.ParseDuration(s); err == nil {
+		return dur, nil
+	}
+	if sec, err := strconv.Atoi(s); err == nil {
+		return time.Duration(sec) * time.Second, nil
+	}
+	return 0, fmt.Errorf("invalid duration %q", raw)
+}
+
+func parseReminderSchedule(raw string) ([]time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "0", "off", "false", "disabled":
+		return []time.Duration{}, nil
+	}
+
+	parts := strings.Split(trimmed, ",")
+	schedule := make([]time.Duration, 0, len(parts))
+	for _, p := range parts {
+		token := strings.TrimSpace(p)
+		if token == "" {
+			return nil, errors.New("empty entry in reminder schedule")
+		}
+		dur, err := ParseDuration(token)
+		if err != nil {
+			return nil, err
+		}
+		if dur <= 0 {
+			return nil, fmt.Errorf("reminder interval must be positive, got %v", dur)
+		}
+		schedule = append(schedule, dur)
+	}
+	if len(schedule) == 0 {
+		return nil, errors.New("reminder schedule cannot be empty")
+	}
+	return schedule, nil
 }
 
 // ResolveDataPath normalizes data paths, appending state.json if a directory or extensionless path is given.
@@ -191,6 +284,17 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxWorkers <= 0 {
 		return fmt.Errorf("MAX_WORKERS must be greater than 0, got %d", c.MaxWorkers)
+	}
+	for i, d := range c.ReminderSchedule {
+		if d <= 0 {
+			return fmt.Errorf("REMINDER_INTERVAL entry %d must be greater than 0, got %v", i, d)
+		}
+	}
+	if c.ReminderMinImprovement < 0.0 || c.ReminderMinImprovement > 1.0 {
+		return fmt.Errorf("REMINDER_MIN_IMPROVEMENT must be between 0.0 and 1.0, got %f", c.ReminderMinImprovement)
+	}
+	if c.UrgentDropDelta < 0.0 || c.UrgentDropDelta > 1.0 {
+		return fmt.Errorf("URGENT_DROP_DELTA must be between 0.0 and 1.0, got %f", c.UrgentDropDelta)
 	}
 
 	parsedURL, err := url.ParseRequestURI(c.NymAPIURL)
