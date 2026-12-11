@@ -23,7 +23,7 @@ Designed specifically to run under tight memory constraints (e.g., Oracle Cloud 
 | :--- | :--- |
 | `/add <id...>` | Add one or more node IDs to the watchlist (validates active bond on Nym API). Supports comma or space separation (e.g. `/add 3182, 4055`). |
 | `/del <id...>` | Remove one or more node IDs from the watchlist. |
-| `/list` | Display all monitored nodes with status emoji (`🟢 HEALTHY`, `🔴 DEGRADED`, `⚪ UNKNOWN`), latest score, and saturation %. |
+| `/list` | Display all monitored nodes with status emoji (`✅ HEALTHY`, `⚠️ DEGRADED`, `🚨 UNREACHABLE`, `❓ UNKNOWN`), latest score, and saturation %. |
 | `/status [id]` | Run an on-demand live routing score check for a specific node or all watchlist nodes. |
 | `/saturation [id]` | Display operator pledge, delegate stake, total stake, and saturation % relative to current epoch parameters. |
 | `/help` | Show command reference and syntax. |

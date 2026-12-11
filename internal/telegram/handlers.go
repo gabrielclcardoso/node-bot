@@ -27,6 +27,20 @@ const HelpMessage = `🤖 <b>Nym Node Bot</b>
 • <code>/saturation [id]</code> — Stake info
 • <code>/help</code> — Show commands`
 
+// statusEmoji returns a colorblind-friendly, shape-distinct emoji for a node status.
+func statusEmoji(state model.NodeStatus) string {
+	switch state {
+	case model.NodeStateHealthy:
+		return "✅"
+	case model.NodeStateDegraded:
+		return "⚠️"
+	case model.NodeStateUnreachable:
+		return "🚨"
+	default:
+		return "❓"
+	}
+}
+
 // sendReply sends an HTML message to chatID, falling back to plain text if needed.
 func sendReply(b *gotgbot.Bot, chatID int64, text string) error {
 	if b == nil || chatID == 0 {
@@ -186,17 +200,7 @@ func (bot *Bot) HandleList(b *gotgbot.Bot, ctx *ext.Context) error {
 		ns, hasState := bot.storage.GetNodeState(nodeID)
 		satInfo, satErr := bot.nymClient.GetNodeSaturation(reqCtx, nodeID)
 
-		var emoji string
-		switch ns.State {
-		case model.NodeStateHealthy:
-			emoji = "🟢"
-		case model.NodeStateDegraded:
-			emoji = "🔴"
-		case model.NodeStateUnreachable:
-			emoji = "🚨"
-		default:
-			emoji = "⚪"
-		}
+		emoji := statusEmoji(ns.State)
 
 		scoreStr := "N/A"
 		if hasState && (ns.LastScore > 0 || ns.State != model.NodeStateUnknown) {
@@ -266,24 +270,14 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 			})
 			ns, _ := bot.storage.GetNodeState(nodeID)
 			stateStr = string(ns.State)
-			switch ns.State {
-			case model.NodeStateHealthy:
-				emoji = "🟢"
-			case model.NodeStateDegraded:
-				emoji = "🔴"
-			case model.NodeStateUnreachable:
-				emoji = "🚨"
-			default:
-				emoji = "⚪"
-			}
+			emoji = statusEmoji(ns.State)
 		} else {
+			status := model.NodeStateDegraded
 			if score >= bot.cfg.MinRoutingScore {
-				emoji = "🟢"
-				stateStr = "HEALTHY"
-			} else {
-				emoji = "🔴"
-				stateStr = "DEGRADED"
+				status = model.NodeStateHealthy
 			}
+			stateStr = string(status)
+			emoji = statusEmoji(status)
 		}
 
 		role := annot.Annotation.CurrentRole
@@ -376,17 +370,7 @@ func (bot *Bot) HandleStatus(b *gotgbot.Bot, ctx *ext.Context) error {
 		res := &results[i]
 		bot.stateMach.ProcessCheck(&res.ns, res.score, res.checkErr, now)
 
-		var emoji string
-		switch res.ns.State {
-		case model.NodeStateHealthy:
-			emoji = "🟢"
-		case model.NodeStateDegraded:
-			emoji = "🔴"
-		case model.NodeStateUnreachable:
-			emoji = "🚨"
-		default:
-			emoji = "⚪"
-		}
+		emoji := statusEmoji(res.ns.State)
 
 		satStr := "N/A"
 		if res.satErr == nil && res.satInfo != nil {

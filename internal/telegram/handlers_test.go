@@ -405,7 +405,7 @@ func TestHandleList(t *testing.T) {
 	if !strings.Contains(msg, "Nodes (2)") {
 		t.Errorf("missing header in list: %s", msg)
 	}
-	if !strings.Contains(msg, "🟢 <b>#3182</b>") || !strings.Contains(msg, "🔴 <b>#4055</b>") {
+	if !strings.Contains(msg, "✅ <b>#3182</b>") || !strings.Contains(msg, "⚠️ <b>#4055</b>") {
 		t.Errorf("missing status lines: %s", msg)
 	}
 	if !strings.Contains(msg, "<code>0.9984</code>") || !strings.Contains(msg, "<code>90.35%</code>") {
@@ -433,7 +433,7 @@ func TestHandleStatus(t *testing.T) {
 		t.Fatalf("expected 1 message, got: %d", len(mockCl.sentMessages))
 	}
 	msg := mockCl.sentMessages[0]
-	if !strings.Contains(msg, "<b>#3182</b>") || !strings.Contains(msg, "0.9984") || !strings.Contains(msg, "90.35%") {
+	if !strings.Contains(msg, "<b>#3182</b>") || !strings.Contains(msg, "✅ <b>HEALTHY</b>") || !strings.Contains(msg, "0.9984") || !strings.Contains(msg, "90.35%") {
 		t.Errorf("unexpected status message: %s", msg)
 	}
 
@@ -605,8 +605,8 @@ func TestHandleStatusHysteresisPreserved(t *testing.T) {
 	}
 
 	msg := mockCl.sentMessages[0]
-	if !strings.Contains(msg, "🟢 <b>HEALTHY</b>") {
-		t.Errorf("expected status message to maintain 🟢 HEALTHY state on single dip, got: %s", msg)
+	if !strings.Contains(msg, "✅ <b>HEALTHY</b>") {
+		t.Errorf("expected status message to maintain ✅ HEALTHY state on single dip, got: %s", msg)
 	}
 
 	// Verify storage reflects ConsecutiveDegraded = 1 and State = HEALTHY
@@ -684,5 +684,23 @@ func TestBotLifecycleAndGetters(t *testing.T) {
 	// Stop without start should be harmless
 	if err := bot.Stop(); err != nil {
 		t.Errorf("unexpected error stopping bot: %v", err)
+	}
+}
+
+func TestStatusEmoji(t *testing.T) {
+	tests := []struct {
+		state model.NodeStatus
+		want  string
+	}{
+		{model.NodeStateHealthy, "✅"},
+		{model.NodeStateDegraded, "⚠️"},
+		{model.NodeStateUnreachable, "🚨"},
+		{model.NodeStateUnknown, "❓"},
+	}
+
+	for _, tt := range tests {
+		if got := statusEmoji(tt.state); got != tt.want {
+			t.Errorf("statusEmoji(%q) = %q, want %q", tt.state, got, tt.want)
+		}
 	}
 }
