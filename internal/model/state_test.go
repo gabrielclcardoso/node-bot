@@ -182,6 +182,26 @@ func TestNodeStateIsMutedAndReminderJSONRoundtrip(t *testing.T) {
 	if (NodeState{MutedUntil: &past}).IsMuted(now) {
 		t.Errorf("expected expired MutedUntil not to be muted")
 	}
+	if (NodeState{MutedUntil: &now}).IsMuted(now) {
+		t.Errorf("expected exact MutedUntil boundary (now == MutedUntil) not to be muted")
+	}
+	if !(NodeState{AckedUntilRecovery: true, MutedUntil: &past}).IsMuted(now) {
+		t.Errorf("expected AckedUntilRecovery with expired MutedUntil to remain muted")
+	}
+
+	orig := NodeState{
+		NodeID:        100,
+		DegradedSince: &now,
+		LastAlertAt:   &past,
+		MutedUntil:    &future,
+	}
+	cloned := orig.Clone()
+	*cloned.DegradedSince = now.Add(time.Hour)
+	*cloned.LastAlertAt = now.Add(time.Hour)
+	*cloned.MutedUntil = now.Add(2 * time.Hour)
+	if !orig.DegradedSince.Equal(now) || !orig.LastAlertAt.Equal(past) || !orig.MutedUntil.Equal(future) {
+		t.Errorf("NodeState.Clone mutated original pointers: %+v", orig)
+	}
 
 	alertAt := now.Add(-1 * time.Hour)
 	s := NewState()

@@ -26,7 +26,7 @@ Designed specifically to run under tight memory constraints (e.g., Oracle Cloud 
 | `/list` | Display all monitored nodes with status emoji (`✅ HEALTHY`, `⚠️ DEGRADED`, `🚨 UNREACHABLE`, `❓ UNKNOWN`), latest score, and saturation %. |
 | `/status [id]` | Run an on-demand live routing score check for a specific node or all watchlist nodes. |
 | `/saturation [id]` | Display operator pledge, delegate stake, total stake, and saturation % relative to current epoch parameters. |
-| `/mute <id> [dur]` | Mute reminders for a node (e.g., `/mute 3182 12h`, `/mute 3182 1d`), or omit duration to mute until recovery. |
+| `/mute <id...> [dur]` | Mute reminders for one or more nodes (e.g., `/mute 3182 12h`, `/mute 3182 1d`), or omit duration to mute until recovery. |
 | `/ack <id...>` | Acknowledge one or more nodes and mute reminders until recovery. |
 | `/unmute <id...>` | Clear an active mute or acknowledgement and resume reminders. |
 | `/help` | Show command reference and syntax. |

@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -122,13 +124,11 @@ func Load(envFiles ...string) (*Config, error) {
 
 	// Check Interval
 	if intervalStr := getEnv("CHECK_INTERVAL", "INTERVAL"); intervalStr != "" {
-		if dur, err := time.ParseDuration(intervalStr); err == nil {
-			cfg.CheckInterval = dur
-		} else if sec, err := strconv.Atoi(intervalStr); err == nil {
-			cfg.CheckInterval = time.Duration(sec) * time.Second
-		} else {
-			return nil, fmt.Errorf("invalid CHECK_INTERVAL '%s': must be a valid duration (e.g. 15m) or seconds integer", intervalStr)
+		dur, err := ParseDuration(intervalStr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid CHECK_INTERVAL '%s': must be a valid duration (e.g. 15m) or seconds integer: %w", intervalStr, err)
 		}
+		cfg.CheckInterval = dur
 	}
 
 	// Min Routing Score
@@ -194,12 +194,15 @@ func Load(envFiles ...string) (*Config, error) {
 	return cfg, nil
 }
 
-// ParseDuration parses a Go duration (e.g. "3h", "30m"), integer seconds (e.g. "900"),
-// or day duration (e.g. "1d", "2d").
-func ParseDuration(raw string) (time.Duration, error) {
+// ParseDurationWithUnit parses a duration string that includes an explicit unit suffix
+// (e.g. "30m", "3h", "0.5d", "1d"). Bare numbers without units (including "0") are rejected.
+func ParseDurationWithUnit(raw string) (time.Duration, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, errors.New("duration cannot be empty")
+	}
+	if strings.IndexFunc(s, unicode.IsLetter) == -1 {
+		return 0, fmt.Errorf("duration %q requires a unit (e.g. 30m, 12h, 1d)", raw)
 	}
 	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "D") {
 		numStr := strings.TrimSpace(s[:len(s)-1])
@@ -207,12 +210,33 @@ func ParseDuration(raw string) (time.Duration, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid day duration %q: %w", raw, err)
 		}
-		return time.Duration(days * float64(24*time.Hour)), nil
+		ns := days * float64(24*time.Hour)
+		if math.IsNaN(ns) || math.IsInf(ns, 0) || ns >= float64(math.MaxInt64) || ns <= float64(math.MinInt64) {
+			return 0, fmt.Errorf("day duration %q is out of range", raw)
+		}
+		return time.Duration(ns), nil
 	}
-	if dur, err := time.ParseDuration(s); err == nil {
+	dur, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
+	}
+	return dur, nil
+}
+
+// ParseDuration parses a Go duration (e.g. "3h", "30m"), day duration (e.g. "1d", "2d"),
+// or bare integer seconds (e.g. "900") with overflow protection.
+func ParseDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("duration cannot be empty")
+	}
+	if dur, err := ParseDurationWithUnit(s); err == nil {
 		return dur, nil
 	}
-	if sec, err := strconv.Atoi(s); err == nil {
+	if sec, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if sec > math.MaxInt64/int64(time.Second) || sec < math.MinInt64/int64(time.Second) {
+			return 0, fmt.Errorf("duration %q overflows", raw)
+		}
 		return time.Duration(sec) * time.Second, nil
 	}
 	return 0, fmt.Errorf("invalid duration %q", raw)
@@ -279,7 +303,7 @@ func (c *Config) Validate() error {
 	if c.CheckInterval <= 0 {
 		return errors.New("CHECK_INTERVAL must be greater than 0")
 	}
-	if c.MinRoutingScore < 0.0 || c.MinRoutingScore > 1.0 {
+	if !(c.MinRoutingScore >= 0.0 && c.MinRoutingScore <= 1.0) {
 		return fmt.Errorf("MIN_ROUTING_SCORE must be between 0.0 and 1.0, got %f", c.MinRoutingScore)
 	}
 	if c.MaxWorkers <= 0 {
@@ -290,10 +314,10 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("REMINDER_INTERVAL entry %d must be greater than 0, got %v", i, d)
 		}
 	}
-	if c.ReminderMinImprovement < 0.0 || c.ReminderMinImprovement > 1.0 {
+	if !(c.ReminderMinImprovement >= 0.0 && c.ReminderMinImprovement <= 1.0) {
 		return fmt.Errorf("REMINDER_MIN_IMPROVEMENT must be between 0.0 and 1.0, got %f", c.ReminderMinImprovement)
 	}
-	if c.UrgentDropDelta < 0.0 || c.UrgentDropDelta > 1.0 {
+	if !(c.UrgentDropDelta >= 0.0 && c.UrgentDropDelta <= 1.0) {
 		return fmt.Errorf("URGENT_DROP_DELTA must be between 0.0 and 1.0, got %f", c.UrgentDropDelta)
 	}
 

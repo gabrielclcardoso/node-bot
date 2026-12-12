@@ -38,6 +38,15 @@ type NodeState struct {
 	AckedUntilRecovery     bool       `json:"acked_until_recovery,omitempty"`
 }
 
+// Clone creates an independent copy of NodeState, deep-copying time pointers.
+func (ns NodeState) Clone() NodeState {
+	cp := ns
+	cp.DegradedSince = cloneTimePtr(ns.DegradedSince)
+	cp.LastAlertAt = cloneTimePtr(ns.LastAlertAt)
+	cp.MutedUntil = cloneTimePtr(ns.MutedUntil)
+	return cp
+}
+
 // IsMuted returns true if reminders for this node are muted or acknowledged until recovery.
 func (ns NodeState) IsMuted(now time.Time) bool {
 	if ns.AckedUntilRecovery {
@@ -77,11 +86,7 @@ func (s *State) Clone() *State {
 	}
 	copy(clone.Watchlist, s.Watchlist)
 	for k, v := range s.Nodes {
-		nodeClone := v
-		nodeClone.DegradedSince = cloneTimePtr(v.DegradedSince)
-		nodeClone.LastAlertAt = cloneTimePtr(v.LastAlertAt)
-		nodeClone.MutedUntil = cloneTimePtr(v.MutedUntil)
-		clone.Nodes[k] = nodeClone
+		clone.Nodes[k] = v.Clone()
 	}
 	return clone
 }

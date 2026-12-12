@@ -396,8 +396,16 @@ func TestReminderConfigParsingAndValidation(t *testing.T) {
 		{"trailing comma", map[string]string{"REMINDER_INTERVAL": "1h,"}},
 		{"min improvement negative", map[string]string{"REMINDER_MIN_IMPROVEMENT": "-0.01"}},
 		{"min improvement > 1", map[string]string{"REMINDER_MIN_IMPROVEMENT": "1.2"}},
+		{"min improvement NaN", map[string]string{"REMINDER_MIN_IMPROVEMENT": "NaN"}},
+		{"min improvement Inf", map[string]string{"REMINDER_MIN_IMPROVEMENT": "+Inf"}},
 		{"urgent drop negative", map[string]string{"URGENT_DROP_DELTA": "-0.1"}},
 		{"urgent drop > 1", map[string]string{"URGENT_DROP_DELTA": "1.5"}},
+		{"urgent drop NaN", map[string]string{"URGENT_DROP_DELTA": "NaN"}},
+		{"urgent drop Inf", map[string]string{"URGENT_DROP_DELTA": "-Inf"}},
+		{"min score NaN", map[string]string{"MIN_ROUTING_SCORE": "NaN"}},
+		{"min score Inf", map[string]string{"MIN_ROUTING_SCORE": "+Inf"}},
+		{"check interval overflow", map[string]string{"CHECK_INTERVAL": "20000000000"}},
+		{"reminder interval overflow", map[string]string{"REMINDER_INTERVAL": "106752d"}},
 	}
 
 	for _, tc := range invalidCases {
@@ -412,5 +420,64 @@ func TestReminderConfigParsingAndValidation(t *testing.T) {
 				t.Errorf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+
+	t.Run("explicit zero boundaries allowed", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("TELEGRAM_BOT_TOKEN", "tok")
+		t.Setenv("TELEGRAM_CHAT_ID", "100")
+		t.Setenv("REMINDER_MIN_IMPROVEMENT", "0")
+		t.Setenv("URGENT_DROP_DELTA", "0")
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("unexpected error for zero bounds: %v", err)
+		}
+		if cfg.ReminderMinImprovement != 0 || cfg.UrgentDropDelta != 0 {
+			t.Errorf("expected zero values, got minImp=%f drop=%f", cfg.ReminderMinImprovement, cfg.UrgentDropDelta)
+		}
+	})
+}
+
+func TestParseDurationAndWithUnit(t *testing.T) {
+	validWithUnit := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"0.5d", 12 * time.Hour},
+		{"1D", 24 * time.Hour},
+		{"3h", 3 * time.Hour},
+		{"45m", 45 * time.Minute},
+	}
+	for _, tc := range validWithUnit {
+		got, err := ParseDurationWithUnit(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseDurationWithUnit(%q) = (%v, %v), want (%v, nil)", tc.in, got, err, tc.want)
+		}
+		got2, err2 := ParseDuration(tc.in)
+		if err2 != nil || got2 != tc.want {
+			t.Errorf("ParseDuration(%q) = (%v, %v), want (%v, nil)", tc.in, got2, err2, tc.want)
+		}
+	}
+
+	// Bare seconds work in ParseDuration, rejected in ParseDurationWithUnit
+	if got, err := ParseDuration("900"); err != nil || got != 900*time.Second {
+		t.Errorf("ParseDuration(\"900\") = (%v, %v), want 900s", got, err)
+	}
+	if _, err := ParseDurationWithUnit("900"); err == nil {
+		t.Errorf("expected ParseDurationWithUnit(\"900\") to fail")
+	}
+	if _, err := ParseDurationWithUnit("0"); err == nil {
+		t.Errorf("expected ParseDurationWithUnit(\"0\") to fail")
+	}
+
+	bad := []string{"", "   ", "NaNd", "+Infd", "-Infd", "106752d", "20000000000", "-20000000000"}
+	for _, in := range bad {
+		if _, err := ParseDuration(in); err == nil {
+			t.Errorf("expected ParseDuration(%q) to fail", in)
+		}
+		if _, err := ParseDurationWithUnit(in); err == nil {
+			t.Errorf("expected ParseDurationWithUnit(%q) to fail", in)
+		}
 	}
 }

@@ -658,3 +658,182 @@ func TestEvaluateReminderUnreachableMuteRecoveryAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected EventNone during transient API error, got %s", evTransient.Type)
 	}
 }
+
+func TestEvaluateReminderBugFixesAndCoverage(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	t.Run("unreachable receiving 1 degraded score suppresses STILL UNREACHABLE", func(t *testing.T) {
+		m := NewMachine(0.95)
+		ns := &model.NodeState{NodeID: 3182, State: model.NodeStateHealthy}
+		for i := 0; i < 3; i++ {
+			m.ProcessCheck(ns, 0, nym.ErrAPIUnavailable, t0.Add(time.Duration(i)*15*time.Minute))
+		}
+		// 2 hours later, node responds with degraded score (0.80): ConsecutiveDegraded=1, still UNREACHABLE
+		tResp := t0.Add(2 * time.Hour)
+		evCheck := m.ProcessCheck(ns, 0.80, nil, tResp)
+		if evCheck.Type != EventNone || ns.State != model.NodeStateUnreachable || ns.ConsecutiveDegraded != 1 {
+			t.Fatalf("unexpected check state: ev=%v ns=%+v", evCheck, ns)
+		}
+		if evRem := m.EvaluateReminder(ns, tResp); evRem.Type != EventNone {
+			t.Fatalf("expected EventNone when UNREACHABLE node just responded with degraded score, got %s", evRem.Type)
+		}
+	})
+
+	t.Run("trend suppression float boundary and zero min improvement", func(t *testing.T) {
+		m := NewMachine(0.95, WithReminderSchedule([]time.Duration{1 * time.Hour}), WithReminderMinImprovement(0.01))
+
+		// 0.80 -> 0.81 (exact 0.01 gain in binary float64) must suppress
+		nsExact := &model.NodeState{
+			NodeID:         1,
+			State:          model.NodeStateDegraded,
+			LastScore:      0.81,
+			DegradedSince:  &t0,
+			LastAlertAt:    &t0,
+			LastAlertScore: 0.80,
+		}
+		if ev := m.EvaluateReminder(nsExact, t0.Add(1*time.Hour)); ev.Type != EventNone {
+			t.Fatalf("expected exact 0.01 gain (0.80 -> 0.81) to suppress reminder, got %s", ev.Type)
+		}
+
+		// 0.80 -> 0.805 (< 0.01 gain) must still fire reminder
+		nsSmall := &model.NodeState{
+			NodeID:         2,
+			State:          model.NodeStateDegraded,
+			LastScore:      0.805,
+			DegradedSince:  &t0,
+			LastAlertAt:    &t0,
+			LastAlertScore: 0.80,
+		}
+		if ev := m.EvaluateReminder(nsSmall, t0.Add(1*time.Hour)); ev.Type != EventStillDegraded {
+			t.Fatalf("expected gain < 0.01 to fire reminder, got %s", ev.Type)
+		}
+
+		// MinImprovement == 0: stalled fires, slight gain suppresses
+		mZero := NewMachine(0.95, WithReminderSchedule([]time.Duration{1 * time.Hour}), WithReminderMinImprovement(0))
+		nsStalled := &model.NodeState{
+			NodeID:         3,
+			State:          model.NodeStateDegraded,
+			LastScore:      0.80,
+			DegradedSince:  &t0,
+			LastAlertAt:    &t0,
+			LastAlertScore: 0.80,
+		}
+		if ev := mZero.EvaluateReminder(nsStalled, t0.Add(1*time.Hour)); ev.Type != EventStillDegraded {
+			t.Fatalf("expected stalled score with minImp=0 to fire reminder, got %s", ev.Type)
+		}
+		nsSlightGain := &model.NodeState{
+			NodeID:         4,
+			State:          model.NodeStateDegraded,
+			LastScore:      0.801,
+			DegradedSince:  &t0,
+			LastAlertAt:    &t0,
+			LastAlertScore: 0.80,
+		}
+		if ev := mZero.EvaluateReminder(nsSlightGain, t0.Add(1*time.Hour)); ev.Type != EventNone {
+			t.Fatalf("expected slight gain with minImp=0 to suppress reminder, got %s", ev.Type)
+		}
+	})
+
+	t.Run("urgent drop mute interaction, schedule-nil, and delta-zero", func(t *testing.T) {
+		// Suppressed while muted, fires after mute expires
+		m := NewMachine(0.95, WithReminderSchedule(nil), WithUrgentDropDelta(0.15))
+		muteEnd := t0.Add(1 * time.Hour)
+		ns := &model.NodeState{
+			NodeID:         10,
+			State:          model.NodeStateDegraded,
+			LastScore:      0.60,
+			DegradedSince:  &t0,
+			LastAlertAt:    &t0,
+			LastAlertScore: 0.85,
+			MutedUntil:     &muteEnd,
+		}
+		if ev := m.EvaluateReminder(ns, t0.Add(30*time.Minute)); ev.Type != EventNone {
+			t.Fatalf("expected urgent drop suppressed while muted, got %s", ev.Type)
+		}
+		// Fires after mute expires even when ReminderSchedule == nil
+		if ev := m.EvaluateReminder(ns, muteEnd.Add(time.Minute)); ev.Type != EventUrgentDrop {
+			t.Fatalf("expected urgent drop after mute expires with nil schedule, got %s", ev.Type)
+		}
+
+		// UrgentDropDelta == 0 disables collapse to 0.0 too
+		mNoUrgent := NewMachine(0.95, WithReminderSchedule(nil), WithUrgentDropDelta(0))
+		nsZero := &model.NodeState{
+			NodeID:         11,
+			State:          model.NodeStateDegraded,
+			LastScore:      0.0,
+			DegradedSince:  &t0,
+			LastAlertAt:    &t0,
+			LastAlertScore: 0.85,
+		}
+		if ev := mNoUrgent.EvaluateReminder(nsZero, t0.Add(15*time.Minute)); ev.Type != EventNone {
+			t.Fatalf("expected UrgentDropDelta=0 to disable collapse alert, got %s", ev.Type)
+		}
+	})
+
+	t.Run("stale AckedUntilRecovery cleared on fresh outage while MutedUntil persists", func(t *testing.T) {
+		m := NewMachine(0.95)
+		futureMute := t0.Add(24 * time.Hour)
+		ns := &model.NodeState{
+			NodeID:             20,
+			State:              model.NodeStateHealthy,
+			AckedUntilRecovery: true,
+			MutedUntil:         &futureMute,
+		}
+		m.ProcessCheck(ns, 0.80, nil, t0)
+		ev := m.ProcessCheck(ns, 0.80, nil, t0.Add(15*time.Minute))
+		if ev.Type != EventDegraded {
+			t.Fatalf("expected EventDegraded, got %s", ev.Type)
+		}
+		if ns.AckedUntilRecovery {
+			t.Errorf("expected stale AckedUntilRecovery cleared on fresh DEGRADED outage")
+		}
+		if ns.MutedUntil == nil || !ns.MutedUntil.Equal(futureMute) {
+			t.Errorf("expected planned MutedUntil preserved on fresh outage")
+		}
+	})
+
+	t.Run("nil, non-down states, legacy unreachable, nil-both backfill, and zero-downtime messages", func(t *testing.T) {
+		m := NewMachine(0.95)
+		if ev := m.EvaluateReminder(nil, t0); ev.Type != EventNone {
+			t.Errorf("expected EventNone for nil")
+		}
+		if ev := m.EvaluateReminder(&model.NodeState{State: model.NodeStateHealthy}, t0); ev.Type != EventNone {
+			t.Errorf("expected EventNone for HEALTHY")
+		}
+		if ev := m.EvaluateReminder(&model.NodeState{State: model.NodeStateUnknown}, t0); ev.Type != EventNone {
+			t.Errorf("expected EventNone for UNKNOWN")
+		}
+
+		// Legacy UNREACHABLE (DegradedSince != nil, LastAlertAt == nil)
+		degSince := t0.Add(-2 * time.Hour)
+		legUnreach := &model.NodeState{
+			NodeID:        30,
+			State:         model.NodeStateUnreachable,
+			DegradedSince: &degSince,
+		}
+		if ev := m.EvaluateReminder(legUnreach, t0); ev.Type != EventStillUnreachable {
+			t.Errorf("expected EventStillUnreachable for legacy unreachable, got %s", ev.Type)
+		}
+
+		// Both LastAlertAt and DegradedSince nil -> initializes baseline without firing
+		noDates := &model.NodeState{NodeID: 31, State: model.NodeStateDegraded, LastScore: 0.80}
+		if ev := m.EvaluateReminder(noDates, t0); ev.Type != EventNone || noDates.LastAlertAt == nil || noDates.DegradedSince == nil {
+			t.Errorf("expected baseline backfill without firing, got ev=%v ns=%+v", ev, noDates)
+		}
+		noDatesUnreach := &model.NodeState{NodeID: 32, State: model.NodeStateUnreachable}
+		if ev := m.EvaluateReminder(noDatesUnreach, t0); ev.Type != EventNone || noDatesUnreach.LastAlertAt == nil || noDatesUnreach.DegradedSince == nil {
+			t.Errorf("expected unreachable baseline backfill without firing, got ev=%v ns=%+v", ev, noDatesUnreach)
+		}
+
+		// Zero-downtime message formatting
+		if msg := (Event{Type: EventStillDegraded, NodeID: 1, Score: 0.8, PreviousScore: 0.85}).Message(); !strings.Contains(msg, "↘ from 0.8500") || strings.Contains(msg, "down ") {
+			t.Errorf("unexpected zero-downtime STILL DEGRADED msg: %s", msg)
+		}
+		if msg := (Event{Type: EventUrgentDrop, NodeID: 1, Score: 0.6, PreviousScore: 0.85}).Message(); !strings.Contains(msg, "SCORE DROP") || strings.Contains(msg, "down ") {
+			t.Errorf("unexpected zero-downtime SCORE DROP msg: %s", msg)
+		}
+		if msg := (Event{Type: EventStillUnreachable, NodeID: 1}).Message(); msg != "🔁 <b>#1 STILL UNREACHABLE</b>" {
+			t.Errorf("unexpected zero-downtime STILL UNREACHABLE msg: %s", msg)
+		}
+	})
+}
