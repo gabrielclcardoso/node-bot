@@ -40,6 +40,7 @@ type App struct {
 	nymClient *nym.Client
 	stateMach *state.Machine
 	tgBot     *telegram.Bot
+	nowFn     func() time.Time
 }
 
 // AppOption configures optional dependencies for App.
@@ -73,6 +74,15 @@ func WithTelegramBot(tgBot *telegram.Bot) AppOption {
 	}
 }
 
+// WithClock overrides the clock function used by monitor cycles (defaults to time.Now().UTC()).
+func WithClock(fn func() time.Time) AppOption {
+	return func(a *App) {
+		if fn != nil {
+			a.nowFn = fn
+		}
+	}
+}
+
 // NewApp initializes application components and dependencies.
 func NewApp(cfg *config.Config, opts ...AppOption) (*App, error) {
 	if cfg == nil {
@@ -80,7 +90,8 @@ func NewApp(cfg *config.Config, opts ...AppOption) (*App, error) {
 	}
 
 	app := &App{
-		cfg: cfg,
+		cfg:   cfg,
+		nowFn: func() time.Time { return time.Now().UTC() },
 	}
 
 	for _, opt := range opts {
@@ -100,7 +111,14 @@ func NewApp(cfg *config.Config, opts ...AppOption) (*App, error) {
 	}
 
 	if app.stateMach == nil {
-		app.stateMach = state.NewMachine(cfg.MinRoutingScore)
+		app.stateMach = state.NewMachine(
+			cfg.MinRoutingScore,
+			state.WithReminderConfig(state.ReminderConfig{
+				Schedule:        cfg.ReminderSchedule,
+				MinImprovement:  cfg.ReminderMinImprovement,
+				UrgentDropDelta: cfg.UrgentDropDelta,
+			}),
+		)
 	}
 
 	if app.tgBot == nil {
@@ -127,7 +145,7 @@ func (a *App) Run(ctx context.Context) error {
 	monitorWg.Add(1)
 	go func() {
 		defer monitorWg.Done()
-		runMonitor(ctx, a.cfg, a.store, a.nymClient, a.stateMach, a.tgBot.Notifier())
+		runMonitorWithClock(ctx, a.cfg, a.store, a.nymClient, a.stateMach, a.tgBot.Notifier(), a.now)
 	}()
 
 	// Wait for shutdown signal
@@ -156,7 +174,14 @@ func (a *App) Run(ctx context.Context) error {
 
 // CheckOnce runs a single on-demand check cycle over the current watchlist without starting long polling.
 func (a *App) CheckOnce(ctx context.Context) ([]state.Event, error) {
-	return runCheckCycle(ctx, a.cfg, a.store, a.nymClient, a.stateMach, a.tgBot.Notifier())
+	return runCheckCycleAt(ctx, a.cfg, a.store, a.nymClient, a.stateMach, a.tgBot.Notifier(), a.now())
+}
+
+func (a *App) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // runMonitor runs the background monitoring loop with initial run and periodic ticker.
@@ -168,11 +193,23 @@ func runMonitor(
 	mach *state.Machine,
 	notifier *telegram.Notifier,
 ) {
+	runMonitorWithClock(ctx, cfg, store, client, mach, notifier, func() time.Time { return time.Now().UTC() })
+}
+
+func runMonitorWithClock(
+	ctx context.Context,
+	cfg *config.Config,
+	store *storage.Storage,
+	client *nym.Client,
+	mach *state.Machine,
+	notifier *telegram.Notifier,
+	nowFn func() time.Time,
+) {
 	slog.Info("Background monitor loop started", "interval", cfg.CheckInterval)
 
 	// Execute initial check cycle
 	slog.Info("Executing initial health check cycle...")
-	if _, err := runCheckCycle(ctx, cfg, store, client, mach, notifier); err != nil && !errors.Is(err, context.Canceled) {
+	if _, err := runCheckCycleAt(ctx, cfg, store, client, mach, notifier, nowFn()); err != nil && !errors.Is(err, context.Canceled) {
 		slog.Warn("Initial health check cycle encountered error", "error", err)
 	}
 
@@ -189,11 +226,17 @@ func runMonitor(
 				return
 			}
 			slog.Debug("Executing periodic health check cycle...")
-			if _, err := runCheckCycle(ctx, cfg, store, client, mach, notifier); err != nil && !errors.Is(err, context.Canceled) {
+			if _, err := runCheckCycleAt(ctx, cfg, store, client, mach, notifier, nowFn()); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Warn("Periodic health check cycle encountered error", "error", err)
 			}
 		}
 	}
+}
+
+type reminderSnapshot struct {
+	lastAlertAt    *time.Time
+	lastAlertScore float64
+	reminderCount  int
 }
 
 // runCheckCycle performs one concurrent polling cycle over all nodes in the watchlist,
@@ -205,6 +248,18 @@ func runCheckCycle(
 	client *nym.Client,
 	mach *state.Machine,
 	notifier *telegram.Notifier,
+) ([]state.Event, error) {
+	return runCheckCycleAt(ctx, cfg, store, client, mach, notifier, time.Now().UTC())
+}
+
+func runCheckCycleAt(
+	ctx context.Context,
+	cfg *config.Config,
+	store *storage.Storage,
+	client *nym.Client,
+	mach *state.Machine,
+	notifier *telegram.Notifier,
+	now time.Time,
 ) ([]state.Event, error) {
 	watchlist := store.GetWatchlist()
 	if len(watchlist) == 0 {
@@ -269,8 +324,8 @@ func runCheckCycle(
 		return nil, cycleCtx.Err()
 	}
 
-	now := time.Now().UTC()
 	var events []state.Event
+	rollbacks := make(map[uint32]reminderSnapshot)
 
 	err := store.UpdateState(func(s *model.State) {
 		for _, res := range results {
@@ -290,6 +345,22 @@ func runCheckCycle(
 				}
 			}
 			ev := mach.ProcessCheck(&ns, res.score, res.err, now)
+			if ev.Type == state.EventNone {
+				var prevAlertAt *time.Time
+				if ns.LastAlertAt != nil {
+					t := *ns.LastAlertAt
+					prevAlertAt = &t
+				}
+				prevSnap := reminderSnapshot{
+					lastAlertAt:    prevAlertAt,
+					lastAlertScore: ns.LastAlertScore,
+					reminderCount:  ns.ReminderCount,
+				}
+				ev = mach.EvaluateReminder(&ns, now)
+				if ev.Type != state.EventNone {
+					rollbacks[res.nodeID] = prevSnap
+				}
+			}
 			s.SetNode(ns)
 			if ev.Type != state.EventNone {
 				events = append(events, ev)
@@ -314,6 +385,30 @@ func runCheckCycle(
 		defer sendCancel()
 		if err := notifier.SendBatch(sendCtx, events); err != nil {
 			slog.Error("Failed to dispatch alert batch", "count", len(events), "error", err)
+			if len(rollbacks) > 0 {
+				if rbErr := store.UpdateState(func(s *model.State) {
+					for nodeID, snap := range rollbacks {
+						if !s.HasWatchlist(nodeID) {
+							continue
+						}
+						ns, exists := s.GetNode(nodeID)
+						if !exists || (ns.State != model.NodeStateDegraded && ns.State != model.NodeStateUnreachable) {
+							continue
+						}
+						if snap.lastAlertAt != nil {
+							t := *snap.lastAlertAt
+							ns.LastAlertAt = &t
+						} else {
+							ns.LastAlertAt = nil
+						}
+						ns.LastAlertScore = snap.lastAlertScore
+						ns.ReminderCount = snap.reminderCount
+						s.SetNode(ns)
+					}
+				}); rbErr != nil {
+					slog.Warn("Failed to roll back reminder baseline after dispatch error", "error", rbErr)
+				}
+			}
 		} else {
 			slog.Info("Alert batch dispatched successfully", "count", len(events))
 		}
@@ -376,6 +471,9 @@ func main() {
 		"max_workers", cfg.MaxWorkers,
 		"nym_api_url", cfg.NymAPIURL,
 		"log_level", cfg.LogLevel,
+		"reminder_schedule", cfg.ReminderSchedule,
+		"reminder_min_improvement", cfg.ReminderMinImprovement,
+		"urgent_drop_delta", cfg.UrgentDropDelta,
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGINT)

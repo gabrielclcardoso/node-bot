@@ -23,14 +23,39 @@ const (
 
 // NodeState tracks the state history and latest telemetry for a single node.
 type NodeState struct {
-	NodeID              uint32     `json:"node_id"`
-	State               NodeStatus `json:"state"`
-	LastScore           float64    `json:"last_score"`
+	NodeID                 uint32     `json:"node_id"`
+	State                  NodeStatus `json:"state"`
+	LastScore              float64    `json:"last_score"`
 	ConsecutiveDegraded    int        `json:"consecutive_degraded"`
 	ConsecutiveHealthy     int        `json:"consecutive_healthy"`
 	ConsecutiveUnreachable int        `json:"consecutive_unreachable,omitempty"`
 	DegradedSince          *time.Time `json:"degraded_since"`
 	LastChecked            time.Time  `json:"last_checked"`
+	LastAlertAt            *time.Time `json:"last_alert_at,omitempty"`
+	LastAlertScore         float64    `json:"last_alert_score,omitempty"`
+	ReminderCount          int        `json:"reminder_count,omitempty"`
+	MutedUntil             *time.Time `json:"muted_until,omitempty"`
+	AckedUntilRecovery     bool       `json:"acked_until_recovery,omitempty"`
+}
+
+// Clone creates an independent copy of NodeState, deep-copying time pointers.
+func (ns NodeState) Clone() NodeState {
+	cp := ns
+	cp.DegradedSince = cloneTimePtr(ns.DegradedSince)
+	cp.LastAlertAt = cloneTimePtr(ns.LastAlertAt)
+	cp.MutedUntil = cloneTimePtr(ns.MutedUntil)
+	return cp
+}
+
+// IsMuted returns true if reminders for this node are muted or acknowledged until recovery.
+func (ns NodeState) IsMuted(now time.Time) bool {
+	if ns.AckedUntilRecovery {
+		return true
+	}
+	if ns.MutedUntil != nil && now.Before(*ns.MutedUntil) {
+		return true
+	}
+	return false
 }
 
 // State represents the complete root persistent state structure.
@@ -61,16 +86,17 @@ func (s *State) Clone() *State {
 	}
 	copy(clone.Watchlist, s.Watchlist)
 	for k, v := range s.Nodes {
-		var degradedSince *time.Time
-		if v.DegradedSince != nil {
-			t := *v.DegradedSince
-			degradedSince = &t
-		}
-		nodeClone := v
-		nodeClone.DegradedSince = degradedSince
-		clone.Nodes[k] = nodeClone
+		clone.Nodes[k] = v.Clone()
 	}
 	return clone
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
 }
 
 // GetNode retrieves the state for a given node ID.

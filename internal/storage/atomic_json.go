@@ -240,12 +240,16 @@ func (s *Storage) RemoveWatchlistNode(nodeID uint32) error {
 	return s.saveLocked(newState)
 }
 
-// GetNodeState retrieves the recorded state for a given node ID.
+// GetNodeState retrieves a deep copy of the recorded state for a given node ID.
 func (s *Storage) GetNodeState(nodeID uint32) (model.NodeState, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	return s.state.GetNode(nodeID)
+	ns, ok := s.state.GetNode(nodeID)
+	if !ok {
+		return model.NodeState{}, false
+	}
+	return ns.Clone(), true
 }
 
 // SetNodeState sets the state for a given node ID and persists it atomically.
@@ -254,7 +258,7 @@ func (s *Storage) SetNodeState(ns model.NodeState) error {
 	defer s.mu.Unlock()
 
 	newState := s.state.Clone()
-	newState.SetNode(ns)
+	newState.SetNode(ns.Clone())
 
 	return s.saveLocked(newState)
 }

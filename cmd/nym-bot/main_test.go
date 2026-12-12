@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,11 +29,17 @@ import (
 type mockTgClient struct {
 	mu       sync.Mutex
 	messages []string
+	sendErr  error
 }
 
 func (m *mockTgClient) RequestWithContext(ctx context.Context, token string, method string, params map[string]any, opts *gotgbot.RequestOpts) (json.RawMessage, error) {
 	m.mu.Lock()
 	if method == "sendMessage" {
+		if m.sendErr != nil {
+			err := m.sendErr
+			m.mu.Unlock()
+			return nil, err
+		}
 		if text, ok := params["text"].(string); ok {
 			m.messages = append(m.messages, text)
 		}
@@ -62,6 +69,12 @@ func (m *mockTgClient) GetAPIURL(opts *gotgbot.RequestOpts) string {
 
 func (m *mockTgClient) FileURL(token string, tgFilePath string, opts *gotgbot.RequestOpts) string {
 	return "http://localhost/file"
+}
+
+func (m *mockTgClient) setSendError(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sendErr = err
 }
 
 func (m *mockTgClient) getMessages() []string {
@@ -477,6 +490,9 @@ func TestDeployFilesVerification(t *testing.T) {
 		"DATA_PATH",
 		"CHECK_INTERVAL",
 		"MIN_ROUTING_SCORE",
+		"REMINDER_INTERVAL",
+		"REMINDER_MIN_IMPROVEMENT",
+		"URGENT_DROP_DELTA",
 		"NYM_API_URL",
 		"MAX_WORKERS",
 		"LOG_LEVEL",
@@ -494,6 +510,10 @@ func TestDeployFilesVerification(t *testing.T) {
 	t.Setenv("DATA_PATH", "")
 	t.Setenv("CHECK_INTERVAL", "")
 	t.Setenv("MIN_ROUTING_SCORE", "")
+	t.Setenv("REMINDER_INTERVAL", "")
+	t.Setenv("REMINDER_SCHEDULE", "")
+	t.Setenv("REMINDER_MIN_IMPROVEMENT", "")
+	t.Setenv("URGENT_DROP_DELTA", "")
 	t.Setenv("NYM_API_URL", "")
 	t.Setenv("MAX_WORKERS", "")
 	t.Setenv("LOG_LEVEL", "")
@@ -550,5 +570,209 @@ func TestBinaryCLIExecution(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "TELEGRAM_BOT_TOKEN is required") {
 		t.Fatalf("expected TELEGRAM_BOT_TOKEN error, got: %s", string(out))
+	}
+}
+
+func TestRunCheckCycleRemindersMuteAndRecovery(t *testing.T) {
+	var nodeScore atomic.Value
+	nodeScore.Store(0.80)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/nym-nodes/annotation/100", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{
+			"node_id": 100,
+			"annotation": {
+				"last_24h_performance": "%.2f",
+				"current_role": "entry"
+			}
+		}`, nodeScore.Load().(float64))
+	})
+
+	app, mockTg, server := setupTestApp(t, mux)
+	defer server.Close()
+
+	if err := app.store.AddWatchlistNode(100); err != nil {
+		t.Fatalf("failed to add node: %v", err)
+	}
+
+	// Seed node in DEGRADED state with an expired LastAlertAt so next check cycle fires a reminder
+	past := time.Now().UTC().Add(-2 * time.Hour)
+	if err := app.store.UpdateNodeState(100, func(ns *model.NodeState) {
+		ns.State = model.NodeStateDegraded
+		ns.LastScore = 0.80
+		ns.ConsecutiveDegraded = 2
+		ns.DegradedSince = &past
+		ns.LastAlertAt = &past
+		ns.LastAlertScore = 0.80
+	}); err != nil {
+		t.Fatalf("failed to seed degraded node: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Cycle dispatches STILL DEGRADED reminder
+	events, err := runCheckCycle(ctx, app.cfg, app.store, app.nymClient, app.stateMach, app.tgBot.Notifier())
+	if err != nil {
+		t.Fatalf("reminder cycle failed: %v", err)
+	}
+	if len(events) != 1 || events[0].Type != state.EventStillDegraded {
+		t.Fatalf("expected 1 EventStillDegraded, got %+v", events)
+	}
+	if msgs := mockTg.getMessages(); len(msgs) != 1 || !strings.Contains(msgs[0], "STILL DEGRADED") {
+		t.Fatalf("expected STILL DEGRADED message, got %v", msgs)
+	}
+
+	// 2. Mute node and backdate LastAlertAt: cycle must suppress reminder
+	expired := time.Now().UTC().Add(-10 * time.Hour)
+	futureMute := time.Now().UTC().Add(4 * time.Hour)
+	_ = app.store.UpdateNodeState(100, func(ns *model.NodeState) {
+		ns.LastAlertAt = &expired
+		ns.MutedUntil = &futureMute
+	})
+	events, err = runCheckCycle(ctx, app.cfg, app.store, app.nymClient, app.stateMach, app.tgBot.Notifier())
+	if err != nil {
+		t.Fatalf("muted cycle failed: %v", err)
+	}
+	if len(events) != 0 || len(mockTg.getMessages()) != 1 {
+		t.Fatalf("expected muted node to suppress reminder, events=%+v msgs=%d", events, len(mockTg.getMessages()))
+	}
+
+	// 3. Two healthy checks recover node and clear MutedUntil
+	nodeScore.Store(0.99)
+	_, _ = runCheckCycle(ctx, app.cfg, app.store, app.nymClient, app.stateMach, app.tgBot.Notifier())
+	events, err = runCheckCycle(ctx, app.cfg, app.store, app.nymClient, app.stateMach, app.tgBot.Notifier())
+	if err != nil {
+		t.Fatalf("recovery cycle failed: %v", err)
+	}
+	if len(events) != 1 || events[0].Type != state.EventRecovered {
+		t.Fatalf("expected EventRecovered, got %+v", events)
+	}
+	ns, _ := app.store.GetNodeState(100)
+	if ns.MutedUntil != nil || ns.AckedUntilRecovery || ns.LastAlertAt != nil || ns.ReminderCount != 0 {
+		t.Fatalf("expected recovery to clear mute and reminder metadata, got %+v", ns)
+	}
+}
+
+func TestNewAppDefaultStateMachineWiring(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := &config.Config{
+		TelegramToken:          "123:TEST",
+		TelegramChatID:         12345,
+		DataPath:               filepath.Join(tmpDir, "state.json"),
+		CheckInterval:          15 * time.Minute,
+		MinRoutingScore:        0.92,
+		NymAPIURL:              "http://localhost",
+		MaxWorkers:             2,
+		ReminderSchedule:       []time.Duration{2 * time.Hour, 4 * time.Hour},
+		ReminderMinImprovement: 0.03,
+		UrgentDropDelta:        0.20,
+	}
+
+	mockClient := &mockTgClient{}
+	tgBotAPI := &gotgbot.Bot{
+		BotClient: mockClient,
+		User:      gotgbot.User{Id: 12345, IsBot: true, Username: "test_bot"},
+	}
+	tgBot, err := telegram.NewBot(cfg, mustNewStorage(t, cfg.DataPath), nym.NewClient(cfg.NymAPIURL), nil, telegram.WithTgBot(tgBotAPI))
+	if err != nil {
+		t.Fatalf("failed to create telegram bot: %v", err)
+	}
+
+	app, err := NewApp(cfg, WithStorage(tgBot.Storage()), WithNymClient(tgBot.NymClient()), WithTelegramBot(tgBot))
+	if err != nil {
+		t.Fatalf("NewApp failed: %v", err)
+	}
+
+	if app.stateMach.MinRoutingScore != 0.92 ||
+		app.stateMach.ReminderMinImprovement != 0.03 ||
+		app.stateMach.UrgentDropDelta != 0.20 ||
+		len(app.stateMach.ReminderSchedule) != 2 ||
+		app.stateMach.ReminderSchedule[0] != 2*time.Hour {
+		t.Fatalf("NewApp did not propagate config to default state machine: %+v", app.stateMach)
+	}
+}
+
+func mustNewStorage(t *testing.T, path string) *storage.Storage {
+	t.Helper()
+	st, err := storage.New(path)
+	if err != nil {
+		t.Fatalf("storage.New failed: %v", err)
+	}
+	return st
+}
+
+func TestRunCheckCycleRollbackAndUrgentAndUnreachableReminders(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("degraded_85")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/nym-nodes/annotation/100", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load().(string) {
+		case "degraded_85":
+			_, _ = fmt.Fprint(w, `{"node_id": 100, "annotation": {"last_24h_performance": "0.85", "current_role": "entry"}}`)
+		case "urgent_60":
+			_, _ = fmt.Fprint(w, `{"node_id": 100, "annotation": {"last_24h_performance": "0.60", "current_role": "entry"}}`)
+		case "error":
+			http.Error(w, "unavailable", http.StatusNotFound)
+		}
+	})
+	mux.HandleFunc("/api/v1/nym-nodes/annotation/200", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "timeout", http.StatusServiceUnavailable)
+	})
+
+	app, mockTg, server := setupTestApp(t, mux)
+	defer server.Close()
+
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	app.nowFn = func() time.Time { return now }
+
+	_ = app.store.AddWatchlistNode(100)
+	_ = app.store.AddWatchlistNode(200)
+
+	ctx := context.Background()
+
+	// Seed node 100 DEGRADED at 0.85 and node 200 UNREACHABLE
+	_ = app.store.UpdateNodeState(100, func(ns *model.NodeState) {
+		ns.State = model.NodeStateDegraded
+		ns.LastScore = 0.85
+		ns.ConsecutiveDegraded = 2
+		ns.DegradedSince = &now
+		ns.LastAlertAt = &now
+		ns.LastAlertScore = 0.85
+	})
+	_ = app.store.UpdateNodeState(200, func(ns *model.NodeState) {
+		ns.State = model.NodeStateUnreachable
+		ns.ConsecutiveUnreachable = 3
+		ns.DegradedSince = &now
+		ns.LastAlertAt = &now
+	})
+
+	// 1. Advance 1h with failing Telegram SendBatch: reminders should roll back
+	now = now.Add(1 * time.Hour)
+	mockTg.setSendError(errors.New("telegram 429"))
+	_, _ = app.CheckOnce(ctx)
+
+	ns100, _ := app.store.GetNodeState(100)
+	ns200, _ := app.store.GetNodeState(200)
+	if ns100.ReminderCount != 0 || ns200.ReminderCount != 0 {
+		t.Fatalf("expected rollback of ReminderCount on SendBatch failure, got 100=%d 200=%d", ns100.ReminderCount, ns200.ReminderCount)
+	}
+
+	// 2. Telegram recovers on next check: node 100 urgent drop (0.85 -> 0.60) + node 200 STILL UNREACHABLE retry
+	mockTg.setSendError(nil)
+	mode.Store("urgent_60")
+	now = now.Add(15 * time.Minute)
+	events, err := app.CheckOnce(ctx)
+	if err != nil {
+		t.Fatalf("CheckOnce failed: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events (urgent drop + unreachable reminder), got %+v", events)
+	}
+	msgs := mockTg.getMessages()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "SCORE DROP") || !strings.Contains(msgs[0], "STILL UNREACHABLE") {
+		t.Fatalf("expected batched SCORE DROP + STILL UNREACHABLE alert, got: %v", msgs)
 	}
 }

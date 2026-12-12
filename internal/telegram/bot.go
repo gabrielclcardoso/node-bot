@@ -39,6 +39,15 @@ func WithUpdater(u *ext.Updater) Option {
 	}
 }
 
+// WithClock overrides the clock function used by handlers (defaults to time.Now().UTC()).
+func WithClock(fn func() time.Time) Option {
+	return func(bot *Bot) {
+		if fn != nil {
+			bot.nowFn = fn
+		}
+	}
+}
+
 // Bot encapsulates Telegram communication, gotgbot dispatcher lifecycle, and command handlers.
 type Bot struct {
 	cfg          *config.Config
@@ -49,6 +58,7 @@ type Bot struct {
 	updater      *ext.Updater
 	dispatcher   *ext.Dispatcher
 	notifier     *Notifier
+	nowFn        func() time.Time
 	handlersOnce sync.Once
 }
 
@@ -64,7 +74,14 @@ func NewBot(cfg *config.Config, store *storage.Storage, client *nym.Client, mach
 		return nil, errors.New("nymClient cannot be nil")
 	}
 	if mach == nil {
-		mach = state.NewMachine(cfg.MinRoutingScore)
+		mach = state.NewMachine(
+			cfg.MinRoutingScore,
+			state.WithReminderConfig(state.ReminderConfig{
+				Schedule:        cfg.ReminderSchedule,
+				MinImprovement:  cfg.ReminderMinImprovement,
+				UrgentDropDelta: cfg.UrgentDropDelta,
+			}),
+		)
 	}
 
 	bot := &Bot{
@@ -72,6 +89,7 @@ func NewBot(cfg *config.Config, store *storage.Storage, client *nym.Client, mach
 		storage:   store,
 		nymClient: client,
 		stateMach: mach,
+		nowFn:     func() time.Time { return time.Now().UTC() },
 	}
 
 	for _, opt := range opts {
@@ -120,6 +138,9 @@ func (b *Bot) RegisterHandlers() {
 		b.dispatcher.AddHandler(handlers.NewCommand("list", auth(b.HandleList)))
 		b.dispatcher.AddHandler(handlers.NewCommand("status", auth(b.HandleStatus)))
 		b.dispatcher.AddHandler(handlers.NewCommand("saturation", auth(b.HandleSaturation)))
+		b.dispatcher.AddHandler(handlers.NewCommand("mute", auth(b.HandleMute)))
+		b.dispatcher.AddHandler(handlers.NewCommand("ack", auth(b.HandleAck)))
+		b.dispatcher.AddHandler(handlers.NewCommand("unmute", auth(b.HandleUnmute)))
 		b.dispatcher.AddHandler(handlers.NewCommand("help", auth(b.HandleHelp)))
 		b.dispatcher.AddHandler(handlers.NewCommand("start", auth(b.HandleHelp)))
 	})
@@ -190,4 +211,11 @@ func (b *Bot) StateMachine() *state.Machine {
 // Config returns the configuration reference.
 func (b *Bot) Config() *config.Config {
 	return b.cfg
+}
+
+func (b *Bot) now() time.Time {
+	if b.nowFn != nil {
+		return b.nowFn().UTC()
+	}
+	return time.Now().UTC()
 }
